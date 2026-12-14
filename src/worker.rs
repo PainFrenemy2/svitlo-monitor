@@ -10,6 +10,7 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use crate::kyiv;
 use crate::net::Http;
 use crate::providers::{self, AddrRow, Fetched, LookupError};
+use crate::update::{self, Found};
 
 pub const WM_WORKER: u32 = WM_APP + 2;
 
@@ -21,7 +22,13 @@ const RETRY_SECS: [u64; 5] = [5, 10, 20, 40, 60];
 pub enum Cmd {
     Refresh,
     SetRegion(String),
-    Lookup { id: u32, city: String, street: String },
+    Lookup {
+        id: u32,
+        city: String,
+        street: String,
+    },
+    /// Ask GitHub for a newer version and download it.
+    CheckUpdate,
     Quit,
 }
 
@@ -29,6 +36,7 @@ pub enum Event {
     Synced(Fetched),
     Failed { error: String, retry_secs: u64 },
     Lookup { id: u32, result: Result<Vec<AddrRow>, LookupError> },
+    Update(Result<Option<Found>, String>),
 }
 
 #[derive(Clone, Copy)]
@@ -76,6 +84,10 @@ fn run(rx: Receiver<Cmd>, t: Target, region: String) {
                     None => Err(LookupError::Other("цей регіон ще не підтримується".into())),
                 };
                 post(t, Event::Lookup { id, result });
+                continue;
+            }
+            Ok(Cmd::CheckUpdate) => {
+                post(t, Event::Update(update::check(&http)));
                 continue;
             }
             Ok(Cmd::Quit) | Err(RecvTimeoutError::Disconnected) => return,

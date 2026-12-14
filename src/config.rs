@@ -10,6 +10,40 @@ use crate::schedule::{DayPlan, Plan, QUEUES, queue_index};
 /// taskbar, and more would not fit on a laptop screen.
 pub const MAX_QUEUES: usize = 6;
 
+/// Where the state is written on the taskbar.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum LabelOn {
+    Off,
+    /// The main taskbar, next to the tray.
+    #[default]
+    Main,
+    /// The taskbar of one monitor, by GDI device name (`\\.\DISPLAY2`).
+    Monitor(String),
+    /// Every taskbar.
+    All,
+}
+
+impl LabelOn {
+    fn parse(v: &str) -> LabelOn {
+        match v {
+            "0" | "off" => LabelOn::Off,
+            // 1.1 had an on/off switch.
+            "" | "1" | "main" => LabelOn::Main,
+            "all" => LabelOn::All,
+            device => LabelOn::Monitor(device.to_string()),
+        }
+    }
+
+    fn ini(&self) -> &str {
+        match self {
+            LabelOn::Off => "off",
+            LabelOn::Main => "main",
+            LabelOn::All => "all",
+            LabelOn::Monitor(device) => device,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     pub region: String,
@@ -20,6 +54,9 @@ pub struct Config {
     pub house: String,
     /// The watched queue found for the saved address: re-checked daily in the background.
     pub addr_queue: Option<usize>,
+    /// The address search did not get through (the site turned programs away): it is
+    /// retried daily in the background until it does.
+    pub addr_pending: bool,
     /// Last day the address was re-checked (ISO date).
     pub address_checked: String,
     /// Notify before an outage.
@@ -30,8 +67,12 @@ pub struct Config {
     pub notify_changes: bool,
     /// `auto` or a GDI monitor device name such as `\\.\DISPLAY2`.
     pub monitor: String,
-    /// State in words on the taskbar, next to the notification area.
-    pub taskbar_label: bool,
+    /// Which taskbars show the state in words.
+    pub taskbar_label: LabelOn,
+    /// Install new versions from the GitHub releases by itself.
+    pub auto_update: bool,
+    /// The newest version the user was told to download by hand (once per version).
+    pub update_offered: String,
     pub tray_promoted: bool,
 }
 
@@ -44,13 +85,16 @@ impl Default for Config {
             street: String::new(),
             house: String::new(),
             addr_queue: None,
+            addr_pending: false,
             address_checked: String::new(),
             warn: true,
             warn_min: 30,
             notify_return: true,
             notify_changes: true,
             monitor: "auto".into(),
-            taskbar_label: true,
+            taskbar_label: LabelOn::Main,
+            auto_update: true,
+            update_offered: String::new(),
             tray_promoted: false,
         }
     }
@@ -66,8 +110,13 @@ fn settings_path() -> PathBuf {
     base_dir("APPDATA").join("settings.ini")
 }
 
+/// `%LOCALAPPDATA%\SvitloMonitor`: the schedule cache and downloaded updates.
+pub fn local_dir() -> PathBuf {
+    base_dir("LOCALAPPDATA")
+}
+
 fn plan_path() -> PathBuf {
-    base_dir("LOCALAPPDATA").join("plan.txt")
+    local_dir().join("plan.txt")
 }
 
 /// Writes through a temporary file so a crash or power cut never leaves a torn file.
@@ -101,6 +150,7 @@ impl Config {
     pub fn parse(text: &str) -> Config {
         let mut c = Config::default();
         let mut legacy_from_address = false;
+        let mut saw_pending = false;
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             let v = v.trim();
@@ -124,6 +174,10 @@ impl Config {
                 }
                 "queue_from_address" => legacy_from_address = flag(v),
                 "addr_queue" => c.addr_queue = queue_index(v),
+                "addr_pending" => {
+                    c.addr_pending = flag(v);
+                    saw_pending = true;
+                }
                 "city" => c.city = v.into(),
                 "street" => c.street = v.into(),
                 "house" => c.house = v.into(),
@@ -137,7 +191,9 @@ impl Config {
                 "notify_return" => c.notify_return = flag(v),
                 "notify_changes" => c.notify_changes = flag(v),
                 "monitor" if !v.is_empty() => c.monitor = v.into(),
-                "taskbar_label" => c.taskbar_label = flag(v),
+                "taskbar_label" => c.taskbar_label = LabelOn::parse(&clean(v)),
+                "auto_update" => c.auto_update = flag(v),
+                "update_offered" => c.update_offered = v.into(),
                 "tray_promoted" => c.tray_promoted = flag(v),
                 _ => {}
             }
@@ -149,6 +205,10 @@ impl Config {
         if c.addr_queue.is_some_and(|q| !c.queues.contains(&q)) {
             c.addr_queue = None;
         }
+        // Up to 1.1: an address saved without its queue means the search did not get through.
+        if !saw_pending && c.addr_queue.is_none() && !c.city.is_empty() && !c.street.is_empty() {
+            c.addr_pending = true;
+        }
         c
     }
 
@@ -156,22 +216,25 @@ impl Config {
         let b = |x: bool| if x { "1" } else { "0" };
         let queues: Vec<&str> = self.queues.iter().map(|&q| QUEUES[q]).collect();
         format!(
-            "; Світло — налаштування\nregion={}\nqueues={}\ncity={}\nstreet={}\nhouse={}\naddr_queue={}\n\
+            "; Світло — налаштування\nregion={}\nqueues={}\ncity={}\nstreet={}\nhouse={}\naddr_queue={}\naddr_pending={}\n\
              address_checked={}\nwarn={}\nwarn_min={}\nnotify_return={}\nnotify_changes={}\nmonitor={}\n\
-             taskbar_label={}\ntray_promoted={}\n",
+             taskbar_label={}\nauto_update={}\nupdate_offered={}\ntray_promoted={}\n",
             clean(&self.region),
             queues.join(","),
             clean(&self.city),
             clean(&self.street),
             clean(&self.house),
             self.addr_queue.map_or("", |q| QUEUES[q]),
+            b(self.addr_pending),
             clean(&self.address_checked),
             b(self.warn),
             self.warn_min,
             b(self.notify_return),
             b(self.notify_changes),
             clean(&self.monitor),
-            b(self.taskbar_label),
+            clean(self.taskbar_label.ini()),
+            b(self.auto_update),
+            clean(&self.update_offered),
             b(self.tray_promoted),
         )
     }
@@ -264,7 +327,7 @@ mod tests {
         assert_eq!(c.queues, vec![4]);
         assert_eq!(c.addr_queue, Some(4));
         assert_eq!(c.warn_min, 15);
-        assert!(c.taskbar_label);
+        assert_eq!(c.taskbar_label, LabelOn::Main);
     }
 
     #[test]
@@ -273,7 +336,8 @@ mod tests {
             queues: vec![0, 4, 9],
             addr_queue: Some(9),
             city: "Луцьк".into(),
-            taskbar_label: false,
+            taskbar_label: LabelOn::Monitor(r"\\.\DISPLAY2".into()),
+            auto_update: false,
             ..Config::default()
         };
         assert_eq!(Config::parse(&c.to_ini()), c);
@@ -293,5 +357,27 @@ mod tests {
         assert_eq!(c.apply_address_queue(2), AddrOutcome::Added);
         assert_eq!(c.queues, vec![0, 2, 9]);
         assert_eq!(c.apply_address_queue(2), AddrOutcome::Already);
+    }
+
+    #[test]
+    fn taskbar_text_place_of_1_1_and_now() {
+        assert_eq!(Config::parse("taskbar_label=1").taskbar_label, LabelOn::Main);
+        assert_eq!(Config::parse("taskbar_label=0").taskbar_label, LabelOn::Off);
+        assert_eq!(Config::parse("taskbar_label=all").taskbar_label, LabelOn::All);
+        let c = Config::parse(r"taskbar_label=\\.\DISPLAY2");
+        assert_eq!(c.taskbar_label, LabelOn::Monitor(r"\\.\DISPLAY2".into()));
+        assert_eq!(Config::parse(&c.to_ini()), c);
+    }
+
+    #[test]
+    fn address_that_did_not_get_through_is_retried() {
+        // 1.1 saved the address of a blocked search, but not its queue.
+        let c = Config::parse("queues=5.1\ncity=Луцьк\nstreet=Шевченка\nhouse=26\naddr_queue=\n");
+        assert!(c.addr_pending);
+        let c = Config::parse("queues=5.1\ncity=Луцьк\nstreet=Шевченка\naddr_queue=5.1\n");
+        assert!(!c.addr_pending);
+        assert!(!Config::parse("queues=5.1\n").addr_pending);
+        let c = Config { city: "Луцьк".into(), street: "Шевченка".into(), ..Config::default() };
+        assert!(!Config::parse(&c.to_ini()).addr_pending);
     }
 }

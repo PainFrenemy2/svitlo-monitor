@@ -6,13 +6,23 @@
 //! taskbar, it hides with it for full-screen games and slides with an auto-hiding taskbar;
 //! per-pixel alpha lets the taskbar's own material show through.
 
+use std::sync::mpsc::{Sender, channel};
+
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC,
-    CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HGDIOBJ, ReleaseDC, ScreenToClient, SelectObject,
+    CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HGDIOBJ, MONITOR_DEFAULTTONEAREST,
+    MonitorFromWindow, ReleaseDC, ScreenToClient, SelectObject,
+};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::System::SystemInformation::GetTickCount64;
-use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, HWINEVENTHOOK, IUIAutomation, SetWinEventHook, TreeScope_Descendants, UIA_AutomationIdPropertyId,
+    UIA_BoundingRectanglePropertyId, UnhookWinEvent,
+};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
@@ -20,11 +30,13 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, Result, w};
 use windows_numerics::Matrix3x2;
 
-use crate::app::{App, WM_LABEL_LAYOUT, try_app};
+use crate::app::{App, WM_LABEL_CLOCK, WM_LABEL_LAYOUT, try_app};
+use crate::config::LabelOn;
 use crate::fmt;
 use crate::gfx::{Align, Canvas, Font, Gfx, Rect};
 use crate::kyiv::{Date, Now};
 use crate::schedule::{Plan, Power, QUEUES, status};
+use crate::sys;
 use crate::theme::Color;
 use crate::tray::{IconState, draw_icon};
 
@@ -376,17 +388,78 @@ pub fn draw(
     w
 }
 
+// ====================================================================== taskbars
+
+/// A taskbar the text can go on.
+#[derive(Clone, Debug)]
+pub struct Taskbar {
+    pub hwnd: HWND,
+    /// GDI device name of its monitor, e.g. `\\.\DISPLAY2`.
+    pub device: String,
+    /// The main taskbar, the one with the tray.
+    pub main: bool,
+}
+
+/// Visible taskbars, the main one first.
+pub fn taskbars() -> Vec<Taskbar> {
+    let mut out = Vec::new();
+    let mut add = |hwnd: HWND, main: bool| {
+        if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+            out.push(Taskbar { hwnd, device: sys::device_name(mon), main });
+        }
+    };
+    unsafe {
+        if let Ok(h) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
+            add(h, true);
+        }
+        let mut after = None;
+        while let Ok(h) = FindWindowExW(None, after, w!("Shell_SecondaryTrayWnd"), PCWSTR::null()) {
+            add(h, false);
+            after = Some(h);
+        }
+    }
+    out
+}
+
+/// Taskbars that show the text under the setting `on`. A chosen monitor that is gone (or
+/// has no taskbar) falls back to the main taskbar, so the text does not silently vanish.
+pub fn targets<'a>(on: &LabelOn, bars: &'a [Taskbar]) -> Vec<&'a Taskbar> {
+    let main = || bars.iter().filter(|b| b.main).collect::<Vec<_>>();
+    match on {
+        LabelOn::Off => Vec::new(),
+        LabelOn::Main => main(),
+        LabelOn::All => bars.iter().collect(),
+        LabelOn::Monitor(device) => {
+            let chosen: Vec<_> = bars.iter().filter(|b| b.device.eq_ignore_ascii_case(device)).collect();
+            if chosen.is_empty() { main() } else { chosen }
+        }
+    }
+}
+
 // ====================================================================== window
+
+/// Where on its taskbar the text goes.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Anchor {
+    /// The main taskbar: just left of the notification area, a window of its own whose
+    /// edge follows the tray icons.
+    Tray(HWND),
+    /// Another monitor's taskbar: just left of its clock. Windows 11 draws that clock
+    /// inside the taskbar, so UI Automation tells where it starts, in pixels from the
+    /// taskbar's right edge; `None` until known.
+    Clock(Option<i32>),
+}
 
 pub struct Label {
     pub hwnd: HWND,
-    taskbar: HWND,
-    notify: HWND,
+    pub taskbar: HWND,
+    anchor: Anchor,
     hooks: Vec<HWINEVENTHOOK>,
-    pub hover: bool,
+    hover: bool,
     tracking: bool,
     /// Destroyed from outside: Explorer restarted.
-    pub dead: bool,
+    dead: bool,
     content: Option<Content>,
     blink: bool,
     /// What is on screen: content, hover, blink, light taskbar, DPI, height.
@@ -398,6 +471,8 @@ pub struct Label {
     pending: bool,
     /// Moves in the current ten seconds: a guard against fighting Explorer over the z-order.
     burst: (u64, u32),
+    /// The last question about the clock: when (ms) and the taskbar's size then.
+    asked: Option<(u64, (i32, i32))>,
 }
 
 impl Drop for Label {
@@ -413,16 +488,8 @@ impl Drop for Label {
     }
 }
 
-fn find_taskbar() -> Option<(HWND, HWND)> {
-    unsafe {
-        let taskbar = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).ok()?;
-        let notify = FindWindowExW(Some(taskbar), None, w!("TrayNotifyWnd"), PCWSTR::null()).ok()?;
-        Some((taskbar, notify))
-    }
-}
-
-/// Explorer moved or re-stacked something on the taskbar: the label follows on the next
-/// turn of the message loop (several events in a row cost one update).
+/// Explorer moved or re-stacked something on a taskbar: the labels follow on the next turn
+/// of the message loop (several events in a row cost one update).
 unsafe extern "system" fn on_taskbar_event(
     _: HWINEVENTHOOK,
     _: u32,
@@ -435,21 +502,34 @@ unsafe extern "system" fn on_taskbar_event(
     if id_object != OBJID_WINDOW.0 {
         return;
     }
-    if let Some(app) = try_app()
-        && let Some(l) = app.label.as_mut()
-        && (hwnd == l.taskbar || hwnd == l.notify)
-        && !l.pending
-    {
+    let Some(app) = try_app() else { return };
+    let mut post = false;
+    for l in app.labels.iter_mut().filter(|l| l.taskbar == hwnd || l.anchor == Anchor::Tray(hwnd)) {
+        post |= !l.pending;
         l.pending = true;
+    }
+    if post {
         unsafe {
             let _ = PostMessageW(Some(app.host), WM_LABEL_LAYOUT, WPARAM(0), LPARAM(0));
         }
     }
 }
 
+fn rect_of(hwnd: HWND) -> RECT {
+    let mut r = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(hwnd, &mut r);
+    }
+    r
+}
+
 impl Label {
-    pub fn create(instance: HINSTANCE) -> Option<Label> {
-        let (taskbar, notify) = find_taskbar()?;
+    pub fn create(instance: HINSTANCE, bar: &Taskbar) -> Option<Label> {
+        let anchor = if bar.main {
+            Anchor::Tray(unsafe { FindWindowExW(Some(bar.hwnd), None, w!("TrayNotifyWnd"), PCWSTR::null()) }.ok()?)
+        } else {
+            Anchor::Clock(None)
+        };
         unsafe {
             let hwnd = CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_NOACTIVATE,
@@ -460,14 +540,14 @@ impl Label {
                 0,
                 1,
                 1,
-                Some(taskbar),
+                Some(bar.hwnd),
                 None,
                 Some(instance),
                 None,
             )
             .ok()?;
             let mut pid = 0;
-            let tid = GetWindowThreadProcessId(taskbar, Some(&mut pid));
+            let tid = GetWindowThreadProcessId(bar.hwnd, Some(&mut pid));
             let hooks = [EVENT_OBJECT_REORDER, EVENT_OBJECT_LOCATIONCHANGE]
                 .iter()
                 .map(|&e| {
@@ -485,8 +565,8 @@ impl Label {
                 .collect();
             Some(Label {
                 hwnd,
-                taskbar,
-                notify,
+                taskbar: bar.hwnd,
+                anchor,
                 hooks,
                 hover: false,
                 tracking: false,
@@ -498,15 +578,53 @@ impl Label {
                 placed: None,
                 pending: false,
                 burst: (0, 0),
+                asked: None,
             })
         }
     }
 
-    /// Still attached to the live taskbar?
-    pub fn valid(&self) -> bool {
+    /// The window is still there, on a live taskbar.
+    pub fn alive(&self) -> bool {
+        let live = |h: HWND| unsafe { IsWindow(Some(h)).as_bool() };
         !self.dead
-            && unsafe { IsWindow(Some(self.hwnd)).as_bool() }
-            && find_taskbar().is_some_and(|(t, n)| t == self.taskbar && n == self.notify)
+            && live(self.hwnd)
+            && live(self.taskbar)
+            && match self.anchor {
+                Anchor::Tray(notify) => live(notify),
+                Anchor::Clock(_) => true,
+            }
+    }
+
+    pub fn on_clock(&self) -> bool {
+        matches!(self.anchor, Anchor::Clock(_))
+    }
+
+    fn bar_size(&self) -> (i32, i32) {
+        let r = rect_of(self.taskbar);
+        (r.right - r.left, r.bottom - r.top)
+    }
+
+    /// Time to ask where the clock is: at first, when the taskbar changed size, and once a
+    /// minute anyway (the clock can get wider).
+    pub fn needs_clock(&self, tick: u64) -> bool {
+        self.on_clock()
+            && match self.asked {
+                None => true,
+                Some((t, size)) => size != self.bar_size() || tick.saturating_sub(t) >= 60_000,
+            }
+    }
+
+    pub fn mark_asked(&mut self, tick: u64) {
+        self.asked = Some((tick, self.bar_size()));
+    }
+
+    /// The clock starts `gap` pixels left of the taskbar's right edge; zero or less: not
+    /// found (Windows 10, a hidden clock), so room is left for a clock of the usual size.
+    pub fn set_clock(&mut self, gap: i32) {
+        if self.on_clock() {
+            let k = unsafe { GetDpiForWindow(self.taskbar) }.max(96) as f32 / 96.0;
+            self.anchor = Anchor::Clock(Some(if gap > 0 { gap } else { (100.0 * k).round() as i32 }));
+        }
     }
 
     pub fn set(&mut self, g: &Gfx, content: Content, blink: bool) {
@@ -515,23 +633,24 @@ impl Label {
         self.refresh(g);
     }
 
-    /// Redraws if anything visible changed and keeps the label next to the tray.
+    /// Redraws if anything visible changed and keeps the label next to the tray or clock.
     pub fn refresh(&mut self, g: &Gfx) {
         let Some(content) = self.content.clone() else { return };
-        let (mut tr, mut nr) = (RECT::default(), RECT::default());
-        unsafe {
-            let _ = GetWindowRect(self.taskbar, &mut tr);
-            let _ = GetWindowRect(self.notify, &mut nr);
-        }
+        let tr = rect_of(self.taskbar);
         let (tw, th) = (tr.right - tr.left, tr.bottom - tr.top);
-        if tw <= th || nr.right <= nr.left {
-            // Vertical taskbar: no room for text.
-            unsafe {
-                let _ = ShowWindow(self.hwnd, SW_HIDE);
+        let edge = match self.anchor {
+            Anchor::Tray(notify) => Some(rect_of(notify)).filter(|r| r.right > r.left).map(|r| r.left),
+            Anchor::Clock(gap) => gap.map(|g| tr.right - g),
+        };
+        let Some(edge) = edge.filter(|_| tw > th) else {
+            // A vertical taskbar has no room for text; the clock may not be found yet.
+            if self.placed.take().is_some() {
+                unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                }
             }
-            self.placed = None;
             return;
-        }
+        };
         let dpi = unsafe { GetDpiForWindow(self.taskbar) }.max(96);
         let k = dpi as f32 / 96.0;
         let light = crate::theme::taskbar_light();
@@ -545,7 +664,7 @@ impl Label {
         }
         let (w, h) = self.size;
         let gap = (2.0 * k).round() as i32;
-        let mut pt = POINT { x: nr.left - gap - w, y: tr.top + (th - h) / 2 };
+        let mut pt = POINT { x: edge - gap - w, y: tr.top + (th - h) / 2 };
         unsafe {
             let _ = ScreenToClient(self.taskbar, &mut pt);
         }
@@ -644,12 +763,69 @@ impl Label {
     }
 
     /// Screen point above the middle of the label: where the panel is anchored.
-    fn anchor(&self) -> POINT {
-        let mut r = RECT::default();
-        unsafe {
-            let _ = GetWindowRect(self.hwnd, &mut r);
-        }
+    fn panel_anchor(&self) -> POINT {
+        let r = rect_of(self.hwnd);
         POINT { x: (r.left + r.right) / 2, y: r.top }
+    }
+}
+
+// ====================================================================== the clock elsewhere
+
+/// Finds the clock on the taskbars of other monitors, on a thread of its own: UI
+/// Automation must not be called from a thread that owns windows of the UI it reads, and
+/// the labels are part of the taskbar. The thread lives while such labels exist.
+pub struct ClockFinder {
+    tx: Sender<isize>,
+}
+
+impl ClockFinder {
+    pub fn start(host: HWND) -> Option<ClockFinder> {
+        let (tx, rx) = channel::<isize>();
+        let host = host.0 as isize;
+        std::thread::Builder::new()
+            .name("taskbar-clock".into())
+            .stack_size(256 * 1024)
+            .spawn(move || unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                if let Ok(uia) = CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER) {
+                    while let Ok(bar) = rx.recv() {
+                        let gap = clock_gap(&uia, HWND(bar as _)).unwrap_or(0);
+                        let _ = PostMessageW(
+                            Some(HWND(host as _)),
+                            WM_LABEL_CLOCK,
+                            WPARAM(bar as usize),
+                            LPARAM(gap as isize),
+                        );
+                    }
+                }
+                CoUninitialize();
+            })
+            .ok()?;
+        Some(ClockFinder { tx })
+    }
+
+    pub fn ask(&self, taskbar: HWND) {
+        let _ = self.tx.send(taskbar.0 as isize);
+    }
+}
+
+/// Pixels from the taskbar's right edge to the left of its clock. On Windows 11 the clock
+/// and the notification bell next to it are buttons with the automation id
+/// `SystemTrayIcon`; one round trip fetches them with their positions.
+unsafe fn clock_gap(uia: &IUIAutomation, bar: HWND) -> Option<i32> {
+    unsafe {
+        let r = rect_of(bar);
+        let root = uia.ElementFromHandle(bar).ok()?;
+        let cond = uia.CreatePropertyCondition(UIA_AutomationIdPropertyId, &VARIANT::from("SystemTrayIcon")).ok()?;
+        let cache = uia.CreateCacheRequest().ok()?;
+        cache.AddProperty(UIA_BoundingRectanglePropertyId).ok()?;
+        let found = root.FindAllBuildCache(TreeScope_Descendants, &cond, &cache).ok()?;
+        let left = (0..found.Length().ok()?)
+            .filter_map(|i| found.GetElement(i).ok()?.CachedBoundingRectangle().ok())
+            .filter(|b| b.right > b.left && b.left > r.left && b.right <= r.right)
+            .map(|b| b.left)
+            .min()?;
+        Some(r.right - left)
     }
 }
 
@@ -658,49 +834,81 @@ impl Label {
 impl App {
     /// Shows, refreshes or removes the taskbar text, following the settings.
     pub fn update_label(&mut self, now: &Now) {
-        if !self.cfg.taskbar_label {
-            self.drop_label();
-            return;
+        let bars = taskbars();
+        let want = targets(&self.cfg.taskbar_label, &bars);
+        // Labels on taskbars that are gone or no longer chosen go. They are taken out of the
+        // list before being dropped: destroying a window sends messages that look for them.
+        let (keep, gone): (Vec<Label>, Vec<Label>) = std::mem::take(&mut self.labels)
+            .into_iter()
+            .partition(|l| l.alive() && want.iter().any(|b| b.hwnd == l.taskbar));
+        self.labels = keep;
+        drop(gone);
+        for bar in want {
+            if !self.labels.iter().any(|l| l.taskbar == bar.hwnd)
+                && let Some(l) = Label::create(self.instance, bar)
+            {
+                self.labels.push(l);
+            }
         }
-        if self.label.as_ref().is_some_and(|l| !l.valid()) {
-            self.drop_label();
-        }
-        if self.label.is_none() {
-            self.label = Label::create(self.instance);
+        if !self.labels.iter().any(Label::on_clock) {
+            self.clock = None;
+        } else if self.clock.is_none() {
+            self.clock = ClockFinder::start(self.host);
         }
         let content = content(&self.plan, &self.cfg.queues, now, self.cfg.warn_min, self.sync.busy);
         let blink = now.unix % 2 == 1;
-        if let Some(l) = self.label.as_mut() {
-            l.set(&self.gfx, content, blink);
+        for l in &mut self.labels {
+            l.set(&self.gfx, content.clone(), blink);
+        }
+        self.ask_clocks();
+    }
+
+    /// Asks where the clock is on the taskbars that need it.
+    fn ask_clocks(&mut self) {
+        let Some(finder) = self.clock.as_ref() else { return };
+        let tick = unsafe { GetTickCount64() };
+        for l in self.labels.iter_mut().filter(|l| l.needs_clock(tick)) {
+            finder.ask(l.taskbar);
+            l.mark_asked(tick);
         }
     }
 
-    /// Removes the taskbar text. Taken out first: destroying the window sends messages
-    /// that look for the label.
-    pub fn drop_label(&mut self) {
-        drop(self.label.take());
+    /// Removes the taskbar text everywhere (taken out first, see `update_label`).
+    pub fn drop_labels(&mut self) {
+        drop(std::mem::take(&mut self.labels));
+        self.clock = None;
     }
 
-    /// The taskbar was rearranged (icons added, DPI, size): move the label along.
+    /// A taskbar was rearranged (icons added, DPI, size): the labels move along.
     pub fn label_layout(&mut self) {
-        if let Some(l) = self.label.as_mut() {
+        let mut lost = false;
+        for l in &mut self.labels {
             l.pending = false;
-            if l.valid() {
+            if l.alive() {
                 l.refresh(&self.gfx);
             } else {
-                self.drop_label();
-                self.update_tray();
+                lost = true;
             }
+        }
+        self.ask_clocks();
+        if lost {
+            self.update_tray();
+        }
+    }
+
+    /// UI Automation found the clock of a taskbar `gap` pixels from its right edge.
+    pub fn label_clock(&mut self, taskbar: HWND, gap: i32) {
+        if let Some(l) = self.labels.iter_mut().find(|l| l.taskbar == taskbar) {
+            l.set_clock(gap);
+            l.refresh(&self.gfx);
         }
     }
 
     pub fn label_msg(&mut self, hwnd: HWND, msg: u32, _wp: WPARAM, _lp: LPARAM) -> Option<LRESULT> {
-        if self.label.as_ref().is_none_or(|l| l.hwnd != hwnd) {
-            return None;
-        }
+        let i = self.labels.iter().position(|l| l.hwnd == hwnd)?;
         match msg {
             WM_MOUSEMOVE => {
-                let l = self.label.as_mut()?;
+                let l = &mut self.labels[i];
                 if !l.tracking {
                     let mut tme = TRACKMOUSEEVENT {
                         cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -719,7 +927,7 @@ impl App {
                 }
             }
             WM_MOUSELEAVE => {
-                let l = self.label.as_mut()?;
+                let l = &mut self.labels[i];
                 l.tracking = false;
                 l.hover = false;
                 l.refresh(&self.gfx);
@@ -727,7 +935,7 @@ impl App {
             // Clicks must not activate the taskbar, or the panel would close at once.
             WM_MOUSEACTIVATE => return Some(LRESULT(MA_NOACTIVATE as isize)),
             WM_LBUTTONUP => {
-                let pt = self.label.as_ref()?.anchor();
+                let pt = self.labels[i].panel_anchor();
                 self.toggle_flyout(Some(pt));
             }
             WM_RBUTTONUP => {
@@ -738,7 +946,7 @@ impl App {
                 self.context_menu(pt);
             }
             WM_NCDESTROY => {
-                self.label.as_mut()?.dead = true;
+                self.labels[i].dead = true;
                 return None;
             }
             _ => return None,
@@ -811,5 +1019,42 @@ mod tests {
         assert_eq!(more_text(3), "ще 3 черги");
         assert_eq!(more_text(5), "ще 5 черг");
         assert_eq!(content(&Plan::default(), &[], &Now::at(d, 12, 0), 30, true).lines[0].detail, "оберіть свою чергу");
+    }
+
+    #[test]
+    fn text_goes_to_the_chosen_taskbars() {
+        let bar = |h: usize, device: &str, main: bool| Taskbar { hwnd: HWND(h as _), device: device.into(), main };
+        let bars = [bar(1, r"\\.\DISPLAY1", true), bar(2, r"\\.\DISPLAY2", false)];
+        let hwnds = |on: LabelOn| targets(&on, &bars).iter().map(|b| b.hwnd.0 as usize).collect::<Vec<_>>();
+        assert_eq!(hwnds(LabelOn::Main), [1]);
+        assert_eq!(hwnds(LabelOn::Monitor(r"\\.\display2".into())), [2]);
+        assert_eq!(hwnds(LabelOn::All), [1, 2]);
+        assert!(hwnds(LabelOn::Off).is_empty());
+        // A monitor that is gone falls back to the main taskbar.
+        assert_eq!(hwnds(LabelOn::Monitor(r"\\.\DISPLAY3".into())), [1]);
+    }
+
+    /// Reads the real taskbars of this PC through UI Automation; opens no windows.
+    #[test]
+    #[ignore]
+    fn finds_the_clock_on_other_taskbars() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).unwrap();
+            for bar in taskbars().iter().filter(|b| !b.main) {
+                let t = std::time::Instant::now();
+                let gap = clock_gap(&uia, bar.hwnd);
+                let r = rect_of(bar.hwnd);
+                println!(
+                    "{} {:?}: clock {:?} px from the right edge {} ({:?})",
+                    bar.device,
+                    r,
+                    gap,
+                    r.right,
+                    t.elapsed()
+                );
+                assert!(gap.is_some_and(|g| g > 20 && g < 400));
+            }
+        }
     }
 }

@@ -167,7 +167,15 @@ fn panel(g: &Gfx, dir: &Path, s: &Shot) -> Result<(), String> {
     })
 }
 
-fn settings_shot(g: &Gfx, dir: &Path, name: &str, dark: bool, queues: &[usize]) -> Result<(), String> {
+fn settings_shot(
+    g: &Gfx,
+    dir: &Path,
+    name: &str,
+    dark: bool,
+    queues: &[usize],
+    upgrade: Option<(&str, bool)>,
+    blocked: bool,
+) -> Result<(), String> {
     let p = if dark { &DARK } else { &LIGHT };
     let plan = sample_plan();
     let cfg = Config {
@@ -193,7 +201,11 @@ fn settings_shot(g: &Gfx, dir: &Path, name: &str, dark: bool, queues: &[usize]) 
     ];
     let outcome =
         if queues.len() > 1 { crate::config::AddrOutcome::Added } else { crate::config::AddrOutcome::Selected };
-    let lookup = Lookup::Found { rows, verdict: Verdict::Queue(4), outcome: Some(outcome) };
+    let lookup = if blocked {
+        Lookup::Blocked
+    } else {
+        Lookup::Found { rows, verdict: Verdict::Queue(4), outcome: Some(outcome) }
+    };
     let m = settings::Model {
         cfg: &cfg,
         plan: &plan,
@@ -205,6 +217,7 @@ fn settings_shot(g: &Gfx, dir: &Path, name: &str, dark: bool, queues: &[usize]) 
         autostart: true,
         t: 0.0,
         fields: Some(["Луцьк", "Шевченка", "26а"]),
+        upgrade,
     };
     render_to_png(g, p, &dir.join(format!("{name}.png")), settings::W, settings::H, |ui| settings::paint(ui, &m))
 }
@@ -328,9 +341,10 @@ pub fn run(dir: &Path) -> Result<(), String> {
     for s in &shots {
         panel(&g, dir, s)?;
     }
-    settings_shot(&g, dir, "settings-dark", true, &[4])?;
-    settings_shot(&g, dir, "settings-light", false, &[4])?;
-    settings_shot(&g, dir, "settings-multi", true, &[4, 9])?;
+    settings_shot(&g, dir, "settings-dark", true, &[4], None, false)?;
+    settings_shot(&g, dir, "settings-light", false, &[4], None, false)?;
+    settings_shot(&g, dir, "settings-multi", true, &[4, 9], None, false)?;
+    settings_shot(&g, dir, "settings-update", true, &[4], Some(("1.3.0", true)), true)?;
     let plan = sample_plan();
     let d = Date::new(2026, 12, 14);
     let strips: [Strip; 8] = [

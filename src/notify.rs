@@ -12,6 +12,8 @@ pub struct Toast {
     pub title: String,
     pub body: String,
     pub icon: IconState,
+    /// Opened by a click on the notification instead of the panel.
+    pub url: Option<&'static str>,
 }
 
 /// Masks of the watched queues for today and tomorrow, as of the previous update.
@@ -83,6 +85,7 @@ impl Notifier {
                         title: titled(q, &format!("Через {} вимкнуть світло", fmt::countdown_min(mins))),
                         body,
                         icon: IconState::Soon { min: mins as u32, alert: false },
+                        url: None,
                     });
                 }
             }
@@ -104,6 +107,7 @@ impl Notifier {
                             title: titled(q, "Вимкнення світла за графіком"),
                             body,
                             icon: IconState::Off,
+                            url: None,
                         });
                     }
                     (Power::Off, Power::On) if cfg.notify_return => {
@@ -114,7 +118,10 @@ impl Notifier {
                             None => format!("Черга {} · наступних вимкнень у графіку немає", QUEUES[q]),
                         };
                         out.push(Toast {
-                            title: titled(q, "Світло має повернутися"), body, icon: IconState::On
+                            title: titled(q, "Світло має повернутися"),
+                            body,
+                            icon: IconState::On,
+                            url: None,
                         });
                     }
                     _ => {}
@@ -162,6 +169,7 @@ impl Notifier {
                     title: "Графік на сьогодні змінився".into(),
                     body: summaries(&today_changed),
                     icon: IconState::On,
+                    url: None,
                 });
             }
             if !tomorrow_new.is_empty() {
@@ -169,6 +177,7 @@ impl Notifier {
                     title: format!("Графік на завтра, {}", fmt::day_month(tomorrow)),
                     body: summaries(&tomorrow_new),
                     icon: IconState::On,
+                    url: None,
                 });
             }
             if !tomorrow_changed.is_empty() {
@@ -176,6 +185,7 @@ impl Notifier {
                     title: "Графік на завтра змінився".into(),
                     body: summaries(&tomorrow_changed),
                     icon: IconState::On,
+                    url: None,
                 });
             }
         }

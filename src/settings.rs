@@ -15,7 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, PCWSTR, w};
 
 use crate::app::{App, WM_REAP, try_app};
-use crate::config::{AddrOutcome, Config, MAX_QUEUES, WARN_CHOICES};
+use crate::config::{AddrOutcome, Config, LabelOn, MAX_QUEUES, WARN_CHOICES};
 use crate::fmt;
 use crate::gfx::{Align, Font, Rect, glyph};
 use crate::kyiv::Now;
@@ -58,6 +58,7 @@ pub enum Hit {
     Autostart,
     Site,
     Source,
+    Release,
 }
 
 pub enum Lookup {
@@ -95,7 +96,11 @@ fn region_rect() -> Rect {
 }
 
 fn monitor_rect() -> Rect {
-    Rect::new(RX + 20.0, 366.0, RW - 40.0, 34.0)
+    Rect::new(RX + 20.0, 336.0, RW - 40.0, 34.0)
+}
+
+fn label_rect() -> Rect {
+    Rect::new(RX + 20.0, 434.0, RW - 40.0, 34.0)
 }
 
 pub struct Model<'a> {
@@ -110,6 +115,8 @@ pub struct Model<'a> {
     pub t: f32,
     /// Snapshot mode: field contents drawn instead of live edit controls.
     pub fields: Option<[&'a str; 3]>,
+    /// A newer version: (version, must be downloaded by hand).
+    pub upgrade: Option<(&'a str, bool)>,
 }
 
 pub fn monitor_choice(cfg: &Config, mons: &[Monitor]) -> String {
@@ -128,13 +135,33 @@ pub fn monitor_choice(cfg: &Config, mons: &[Monitor]) -> String {
     }
 }
 
+/// Where the taskbar text is, in the closed dropdown.
+pub fn label_choice(cfg: &Config, mons: &[Monitor]) -> String {
+    match &cfg.taskbar_label {
+        LabelOn::Off => "Не показувати".into(),
+        LabelOn::Main if mons.len() < 2 => "Біля годинника".into(),
+        LabelOn::Main => "Основний монітор".into(),
+        LabelOn::All => "На всіх моніторах".into(),
+        LabelOn::Monitor(device) => match mons.iter().position(|m| m.device.eq_ignore_ascii_case(device)) {
+            Some(i) => {
+                let mut s = sys::monitor_label(mons, i);
+                if mons[i].primary {
+                    s.push_str(" · основний");
+                }
+                s
+            }
+            None => "Недоступний — основний".into(),
+        },
+    }
+}
+
 pub fn paint(ui: &mut Ui<Hit>, m: &Model) {
     let p = ui.p;
     ui.fill(Rect::new(0.0, 0.0, 4000.0, 4000.0), p.bg);
     queue_card(ui, m);
     notify_card(ui, m);
     panel_card(ui, m);
-    about(ui);
+    about(ui, m);
     let _ = p;
 }
 
@@ -288,7 +315,7 @@ fn lookup_status(ui: &mut Ui<Hit>, m: &Model, r: Rect) {
                 (Some(glyph::WARNING), p.orange, "Нічого не знайдено — спробуйте частину назви".into())
             }
         },
-        Lookup::Blocked => (Some(glyph::WARNING), p.orange, "Сайт обленерго просить перевірку «я не робот»".into()),
+        Lookup::Blocked => (Some(glyph::WARNING), p.orange, "Сайт обленерго зараз не пускає програми".into()),
         Lookup::Failed(e) => (Some(glyph::WARNING), p.orange, format!("Не вдалося: {e}")),
         Lookup::Invalid(msg) => (Some(glyph::WARNING), p.orange, (*msg).into()),
     };
@@ -372,7 +399,7 @@ fn lookup_results(ui: &mut Ui<Hit>, m: &Model) {
         }
         Lookup::Blocked => {
             let h = ui.para(
-                "Знайдіть адресу на сайті в браузері, а потім оберіть підчергу вище. Пошук у застосунку запрацює, щойно сайт зніме перевірку.",
+                "Це захист сайту від ботів (перевірка «я не робот»), а не збій Світла. Знайдіть адресу на сайті й позначте підчергу вище. Адресу перевірятимемо раз на день і підставимо чергу самі, щойно сайт відкриється.",
                 area.x,
                 area.y,
                 area.w,
@@ -414,32 +441,32 @@ fn notify_card(ui: &mut Ui<Hit>, m: &Model) {
     let cfg = m.cfg;
     let x = RX + 20.0;
     let w = RW - 40.0;
-    ui.card(Rect::new(RX, 24.0, RW, 256.0));
+    ui.card(Rect::new(RX, 24.0, RW, 226.0));
     ui.text("Сповіщення", Rect::new(x, 42.0, w, 26.0), Font::display(18.0, 600), p.text, Align::Start);
+    ui.link(x + w, 43.0, 26.0, "Перевірити", None, Hit::TestToast, true);
     toggle_row(ui, 80.0, "Перед вимкненням", cfg.warn, Hit::Warn);
     let sel = WARN_CHOICES.iter().position(|&v| v == cfg.warn_min).unwrap_or(2);
     ui.segmented(Rect::new(x, 110.0, w, 30.0), &["5 хв", "15 хв", "30 хв", "1 год"], sel, true, Hit::WarnMin);
     toggle_row(ui, 158.0, "Коли повернеться світло", cfg.notify_return, Hit::Return);
     toggle_row(ui, 194.0, "Зміни в графіку", cfg.notify_changes, Hit::Changes);
     ui.text("і графік на завтра, щойно вийде", Rect::new(x, 216.0, w - 50.0, 16.0), CAPTION, p.text3, Align::Start);
-    ui.link(x + 6.0, 240.0, 26.0, "Надіслати тестове сповіщення", None, Hit::TestToast, false);
 }
 
 fn panel_card(ui: &mut Ui<Hit>, m: &Model) {
     let p = ui.p;
     let x = RX + 20.0;
     let w = RW - 40.0;
-    ui.card(Rect::new(RX, 296.0, RW, 236.0));
-    ui.text("Панель", Rect::new(x, 314.0, w, 26.0), Font::display(18.0, 600), p.text, Align::Start);
-    ui.text("Відкривати на моніторі", Rect::new(x, 346.0, w, 16.0), SMALL, p.text2, Align::Start);
+    ui.card(Rect::new(RX, 266.0, RW, 266.0));
+    ui.text("Панель", Rect::new(x, 284.0, w, 26.0), Font::display(18.0, 600), p.text, Align::Start);
+    ui.text("Відкривати на моніторі", Rect::new(x, 316.0, w, 16.0), SMALL, p.text2, Align::Start);
     ui.dropdown(monitor_rect(), &monitor_choice(m.cfg, m.monitors), Hit::Monitor);
-    ui.link(x + 6.0, 404.0, 26.0, "Показати, де відкриється", Some(glyph::MONITOR), Hit::ShowWhere, false);
-    toggle_row(ui, 444.0, "Напис на панелі завдань", m.cfg.taskbar_label, Hit::Label);
-    ui.text("стан і час біля годинника", Rect::new(x, 466.0, w - 50.0, 16.0), CAPTION, p.text3, Align::Start);
-    toggle_row(ui, 496.0, "Запускати з Windows", m.autostart, Hit::Autostart);
+    ui.link(x + 6.0, 374.0, 26.0, "Показати, де відкриється", Some(glyph::MONITOR), Hit::ShowWhere, false);
+    ui.text("Напис на панелі завдань", Rect::new(x, 414.0, w, 16.0), SMALL, p.text2, Align::Start);
+    ui.dropdown(label_rect(), &label_choice(m.cfg, m.monitors), Hit::Label);
+    toggle_row(ui, 488.0, "Запускати з Windows", m.autostart, Hit::Autostart);
 }
 
-fn about(ui: &mut Ui<Hit>) {
+fn about(ui: &mut Ui<Hit>, m: &Model) {
     let p = ui.p;
     let y = 552.0;
     if let Some(c) = ui.canvas() {
@@ -452,15 +479,18 @@ fn about(ui: &mut Ui<Hit>) {
         p.text,
         Align::Start,
     );
-    ui.text(
-        "Монітор графіків відключень",
-        Rect::new(RX + 42.0, y + 18.0, RW - 42.0, 16.0),
-        CAPTION,
-        p.text3,
-        Align::Start,
-    );
+    let (line, color) = match m.upgrade {
+        Some((v, false)) => (format!("Оновиться до {v} після закриття"), p.text2),
+        Some((v, true)) => (format!("Вийшла версія {v}"), p.text2),
+        None => ("Монітор графіків відключень".to_string(), p.text3),
+    };
+    ui.text(&line, Rect::new(RX + 42.0, y + 18.0, RW - 42.0, 16.0), CAPTION, color, Align::Start);
     let w1 = ui.link(RX + 10.0, y + 46.0, 26.0, "Графік на сайті", Some(glyph::OPEN), Hit::Site, false);
-    ui.link(RX + 10.0 + w1 + 22.0, y + 46.0, 26.0, "GitHub", Some(glyph::OPEN), Hit::Source, false);
+    let (label, hit) = match m.upgrade {
+        Some((_, true)) => ("Завантажити", Hit::Release),
+        _ => ("GitHub", Hit::Source),
+    };
+    ui.link(RX + 10.0 + w1 + 22.0, y + 46.0, 26.0, label, Some(glyph::OPEN), hit, false);
 }
 
 // ---------------------------------------------------------------- window
@@ -712,6 +742,12 @@ impl App {
         if self.settings.as_ref().is_none_or(|s| s.lookup_id != id) {
             return;
         }
+        // A search that did not get through is retried in the background, from tomorrow.
+        self.cfg.addr_pending = result.is_err();
+        if self.cfg.addr_pending {
+            self.cfg.address_checked = crate::kyiv::now().date.iso();
+        }
+        self.cfg.save();
         let state = match result {
             Ok(rows) => {
                 let v = verdict(&rows, &self.cfg.house);
@@ -818,6 +854,7 @@ impl App {
                 title: format!("Через {} вимкнуть світло", fmt::countdown_min(self.cfg.warn_min as i64)),
                 body: "Так виглядатиме попередження. Сповіщення працюють".into(),
                 icon: crate::tray::IconState::Soon { min: self.cfg.warn_min, alert: false },
+                url: None,
             }),
             Hit::Region => {
                 let items: Vec<(String, bool, bool)> = REGIONS
@@ -862,9 +899,45 @@ impl App {
             }
             Hit::ShowWhere => self.show_flyout(None, true),
             Hit::Label => {
-                self.cfg.taskbar_label = !self.cfg.taskbar_label;
-                self.cfg.save();
-                self.update_tray();
+                // Every monitor, marked where Windows shows no taskbar; the main one is
+                // "next to the tray" whichever monitor that is.
+                let mons = sys::monitors();
+                let bars = crate::label::taskbars();
+                let mut items = Vec::new();
+                let mut values = Vec::new();
+                for (i, m) in mons.iter().enumerate() {
+                    let has_bar = m.primary || bars.iter().any(|b| b.device.eq_ignore_ascii_case(&m.device));
+                    let (w, h) = m.resolution();
+                    let name = sys::monitor_label(&mons, i);
+                    let (label, value) = match (m.primary, has_bar) {
+                        (true, _) if mons.len() < 2 => ("Біля годинника".to_string(), LabelOn::Main),
+                        (true, _) => (format!("{name} — {w}×{h}, основний"), LabelOn::Main),
+                        (false, true) => (format!("{name} — {w}×{h}"), LabelOn::Monitor(m.device.clone())),
+                        (false, false) => {
+                            (format!("{name} — немає панелі завдань"), LabelOn::Monitor(m.device.clone()))
+                        }
+                    };
+                    items.push((label, has_bar, self.cfg.taskbar_label == value));
+                    values.push(Some(value));
+                }
+                if bars.len() > 1 {
+                    items.push(("На всіх моніторах".to_string(), true, self.cfg.taskbar_label == LabelOn::All));
+                    values.push(Some(LabelOn::All));
+                }
+                items.push((String::new(), true, false));
+                values.push(None);
+                items.push(("Не показувати".to_string(), true, self.cfg.taskbar_label == LabelOn::Off));
+                values.push(Some(LabelOn::Off));
+                if let Some(i) = self.popup_menu(hwnd, label_rect(), &items)
+                    && let Some(v) = values[i].clone()
+                {
+                    self.cfg.taskbar_label = v;
+                    self.cfg.save();
+                    if let Some(s) = self.settings.as_mut() {
+                        s.monitors = mons;
+                    }
+                    self.update_tray();
+                }
             }
             Hit::Autostart => {
                 if let Some(s) = self.settings.as_mut() {
@@ -874,13 +947,15 @@ impl App {
             }
             Hit::Site => sys::open_url(providers::site_url(&self.cfg.region)),
             Hit::Source => sys::open_url(REPO),
+            Hit::Release => sys::open_url(crate::update::RELEASES),
         }
         self.refresh_settings();
     }
 
-    fn paint_settings(&mut self) {
+    pub fn paint_settings(&mut self) {
         let now = crate::kyiv::now();
         let t = self.anim_time();
+        let upgrade = self.upgrade.as_ref().map(|u| (u.version(), matches!(u, crate::app::Upgrade::Manual(_))));
         let Some(s) = self.settings.as_deref_mut() else { return };
         let Settings { s: surface, lookup, scroll, focus, monitors, autostart, .. } = s;
         let m = Model {
@@ -894,6 +969,7 @@ impl App {
             autostart: *autostart,
             t,
             fields: None,
+            upgrade,
         };
         surface.paint(&self.gfx, self.pal, |ui| paint(ui, &m));
     }

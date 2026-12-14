@@ -296,6 +296,17 @@ unsafe extern "system" fn enum_monitor(mon: HMONITOR, _: HDC, _: *mut RECT, data
     }
 }
 
+/// GDI device name of a monitor, e.g. `\\.\DISPLAY2`.
+pub fn device_name(mon: HMONITOR) -> String {
+    let mut mi = MONITORINFOEXW::default();
+    mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    if !unsafe { GetMonitorInfoW(mon, &mut mi.monitorInfo as *mut MONITORINFO) }.as_bool() {
+        return String::new();
+    }
+    let n = mi.szDevice.iter().position(|&c| c == 0).unwrap_or(mi.szDevice.len());
+    String::from_utf16_lossy(&mi.szDevice[..n])
+}
+
 /// Active monitors, left to right.
 pub fn monitors() -> Vec<Monitor> {
     let mut list: Vec<Monitor> = Vec::new();

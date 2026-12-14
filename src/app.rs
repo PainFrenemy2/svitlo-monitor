@@ -11,6 +11,7 @@ use std::sync::mpsc::Sender;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount64;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Shell::NIN_BALLOONUSERCLICK;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
@@ -19,7 +20,7 @@ use crate::config::{self, AddrOutcome, Config};
 use crate::flyout::{self, Flyout};
 use crate::gfx::Gfx;
 use crate::kyiv::{self, Now};
-use crate::label::{self, Label};
+use crate::label::{self, ClockFinder, Label};
 use crate::notify::{Notifier, Toast};
 use crate::providers::{self, AddrRow, LookupError, Verdict};
 use crate::schedule::{Plan, Power, QUEUES, status};
@@ -27,6 +28,7 @@ use crate::settings::{self, Settings};
 use crate::sys;
 use crate::theme::{self, Palette};
 use crate::tray::{IconState, Tray, WM_TRAY};
+use crate::update::{self, Found, Update};
 use crate::worker::{self, Cmd, Event, WM_WORKER};
 
 pub const HOST_CLASS: PCWSTR = w!("SvitloMonitorHost");
@@ -34,6 +36,9 @@ pub const WM_SHOW_PANEL: u32 = WM_APP + 3;
 pub const WM_REAP: u32 = WM_APP + 4;
 /// The taskbar was rearranged; posted by the label's event hook.
 pub const WM_LABEL_LAYOUT: u32 = WM_APP + 5;
+/// UI Automation found the clock on a taskbar: wParam the taskbar, lParam pixels from its
+/// right edge (0: not found).
+pub const WM_LABEL_CLOCK: u32 = WM_APP + 6;
 
 const TIMER_TICK: usize = 1;
 const TIMER_PROMOTE: usize = 2;
@@ -63,7 +68,18 @@ pub struct App {
     pub pal: &'static Palette,
     pub flyout: Option<Box<Flyout>>,
     pub settings: Option<Box<Settings>>,
-    pub label: Option<Label>,
+    /// The state in words, on each chosen taskbar.
+    pub labels: Vec<Label>,
+    /// Finds the clock on other monitors' taskbars while labels sit there.
+    pub clock: Option<ClockFinder>,
+    /// A newer version: downloaded and waiting for the windows to close, or one this copy
+    /// cannot put in place itself.
+    pub upgrade: Option<Upgrade>,
+    /// When to ask GitHub for a new version next (Unix seconds).
+    next_update: i64,
+    /// What a click on the last notification opens, if not the panel.
+    toast_url: Option<&'static str>,
+    toast_at: u64,
     pub flyout_hidden_at: u64,
     pub lookup_seq: u32,
     notifier: Notifier,
@@ -73,6 +89,22 @@ pub struct App {
     promote_tries: u32,
     background_lookup: bool,
     trimmed: bool,
+}
+
+/// A version newer than this one.
+pub enum Upgrade {
+    Ready(Update),
+    /// The exe could not be replaced (a write-protected folder): the user gets it from GitHub.
+    Manual(String),
+}
+
+impl Upgrade {
+    pub fn version(&self) -> &str {
+        match self {
+            Upgrade::Ready(u) => &u.version,
+            Upgrade::Manual(v) => v,
+        }
+    }
 }
 
 static APP: AtomicPtr<App> = AtomicPtr::new(std::ptr::null_mut());
@@ -118,7 +150,8 @@ fn register_class(instance: HINSTANCE, name: PCWSTR, proc: WNDPROC, icon: bool) 
 }
 
 /// Runs the tray app until the user quits.
-pub fn run(autostart: bool) {
+/// `autostart`: started with Windows (no panel); `updated`: started by the previous version.
+pub fn run(autostart: bool, updated: bool) {
     unsafe {
         let instance: HINSTANCE = GetModuleHandleW(None).map(Into::into).unwrap_or_default();
         register_class(instance, HOST_CLASS, Some(host_proc), true);
@@ -164,7 +197,12 @@ pub fn run(autostart: bool) {
             pal: theme::app_palette(),
             flyout: None,
             settings: None,
-            label: None,
+            labels: Vec::new(),
+            clock: None,
+            upgrade: None,
+            next_update: now.unix + update::FIRST_CHECK.as_secs() as i64,
+            toast_url: None,
+            toast_at: 0,
             flyout_hidden_at: 0,
             lookup_seq: 0,
             notifier: Notifier::default(),
@@ -190,6 +228,14 @@ pub fn run(autostart: bool) {
         app.notifier.plan_updated(&app.plan, &app.cfg, &now);
         app.notifier.tick(&app.plan, &app.cfg, &now);
         app.tick();
+        if updated {
+            app.queue_toast(Toast {
+                title: format!("Світло оновлено до {}", env!("CARGO_PKG_VERSION")),
+                body: "Черги й налаштування збережено. Що нового — на GitHub".into(),
+                icon: IconState::On,
+                url: Some(update::RELEASES),
+            });
+        }
         if !app.cfg.tray_promoted {
             SetTimer(Some(host), TIMER_PROMOTE, 3000, None);
         }
@@ -303,6 +349,7 @@ impl App {
         }
         self.update_tray_at(&now);
         self.recheck_address(&now);
+        self.check_update(&now);
         // The last ten minutes count down in seconds (and the last five blink): tick every
         // second then, otherwise once a minute on the minute.
         let close = self.cfg.queues.iter().any(|&q| {
@@ -320,6 +367,8 @@ impl App {
     }
 
     pub fn show_toast(&mut self, t: &Toast) {
+        self.toast_url = t.url;
+        self.toast_at = unsafe { GetTickCount64() };
         let dpi = sys::dpi_of(sys::primary_monitor());
         self.tray.toast(&self.gfx, &t.title, &t.body, t.icon, dpi);
     }
@@ -418,6 +467,7 @@ impl App {
                 self.update_tray_at(&now);
                 self.refresh_flyout();
             }
+            Event::Update(result) => self.update_checked(result),
             Event::Lookup { id: 0, result } => self.background_lookup_done(result),
             Event::Lookup { id, result } => self.lookup_done(id, result),
         }
@@ -427,7 +477,7 @@ impl App {
     /// streets between queues.
     fn recheck_address(&mut self, now: &Now) {
         let c = &self.cfg;
-        if c.addr_queue.is_none()
+        if (c.addr_queue.is_none() && !c.addr_pending)
             || c.city.is_empty()
             || c.street.is_empty()
             || self.background_lookup
@@ -446,7 +496,30 @@ impl App {
     fn background_lookup_done(&mut self, result: Result<Vec<AddrRow>, LookupError>) {
         self.background_lookup = false;
         let Ok(rows) = result else { return };
-        if let Verdict::Queue(q) = providers::verdict(&rows, &self.cfg.house)
+        let verdict = providers::verdict(&rows, &self.cfg.house);
+        if self.cfg.addr_pending {
+            // The search the site turned away went through at last.
+            self.cfg.addr_pending = false;
+            self.cfg.save();
+            if let Verdict::Queue(q) = verdict {
+                let outcome = self.apply_address_queue(q);
+                if outcome != AddrOutcome::Already {
+                    let what = if outcome == AddrOutcome::Selected {
+                        "стежимо за нею"
+                    } else {
+                        "додали до ваших черг"
+                    };
+                    self.queue_toast(Toast {
+                        title: format!("За вашою адресою — черга {}", QUEUES[q]),
+                        body: format!("{}, {}: {what}", self.cfg.city, self.cfg.street),
+                        icon: IconState::On,
+                        url: None,
+                    });
+                }
+            }
+            return;
+        }
+        if let Verdict::Queue(q) = verdict
             && let Some(old) = self.cfg.addr_queue
             && old != q
             && let AddrOutcome::Replaced(_) = self.apply_address_queue(q)
@@ -458,6 +531,7 @@ impl App {
                     self.cfg.city, self.cfg.street, QUEUES[old]
                 ),
                 icon: IconState::On,
+                url: None,
             });
         }
     }
@@ -473,6 +547,74 @@ impl App {
         }
         if self.flyout.is_none() && self.settings.is_none() {
             sys::trim_memory();
+            self.install_update();
+        }
+    }
+
+    /// Twice a day: is there a newer version? The answer comes back as `Event::Update`.
+    fn check_update(&mut self, now: &Now) {
+        if let Some(Upgrade::Ready(_)) = self.upgrade {
+            return self.install_update();
+        }
+        if !self.cfg.auto_update || now.unix < self.next_update {
+            return;
+        }
+        self.next_update = now.unix + update::CHECK_EVERY.as_secs() as i64;
+        let _ = self.worker.send(Cmd::CheckUpdate);
+    }
+
+    fn update_checked(&mut self, result: Result<Option<Found>, String>) {
+        match result {
+            Ok(Some(Found::Ready(u))) => {
+                self.upgrade = Some(Upgrade::Ready(u));
+                self.install_update();
+                self.paint_settings();
+            }
+            Ok(Some(Found::Manual(version))) => self.offer_update(version),
+            Ok(None) => {}
+            // No network yet, or GitHub is down: again in an hour.
+            Err(_) => self.next_update = kyiv::now().unix + 3600,
+        }
+    }
+
+    /// A newer version this copy cannot put in place: one notification per version, and a
+    /// download link in the settings.
+    fn offer_update(&mut self, version: String) {
+        if self.cfg.update_offered != version {
+            self.cfg.update_offered = version.clone();
+            self.cfg.save();
+            self.queue_toast(Toast {
+                title: format!("Вийшла нова версія Світла — {version}"),
+                body: "Оновіть її вручну: натисніть, щоб завантажити з GitHub".into(),
+                icon: IconState::On,
+                url: Some(update::RELEASES),
+            });
+        }
+        self.upgrade = Some(Upgrade::Manual(version));
+        self.paint_settings();
+    }
+
+    /// Nothing of the app is in use: no panel, settings, menu or fresh notification.
+    fn idle(&self) -> bool {
+        let mut gti = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        let menu = unsafe { GetGUIThreadInfo(GetCurrentThreadId(), &mut gti) }.is_ok()
+            && (gti.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE)).0 != 0;
+        let toast = unsafe { GetTickCount64() }.saturating_sub(self.toast_at) < 60_000;
+        !menu && !toast && self.toasts.is_empty() && !self.flyout_visible() && self.settings.is_none()
+    }
+
+    /// Puts a downloaded version in place and hands over to it, once nothing is in use.
+    fn install_update(&mut self) {
+        let Some(Upgrade::Ready(u)) = &self.upgrade else { return };
+        if !self.idle() {
+            return;
+        }
+        match update::install(u) {
+            Ok(()) => self.quit(),
+            Err(_) => {
+                let version = u.version.clone();
+                self.offer_update(version);
+            }
         }
     }
 
@@ -524,7 +666,7 @@ impl App {
     fn quit(&mut self) {
         self.cfg.save();
         let _ = self.worker.send(Cmd::Quit);
-        self.drop_label();
+        self.drop_labels();
         self.tray.remove();
         unsafe {
             if let Some(s) = self.settings.as_ref() {
@@ -543,7 +685,10 @@ impl App {
         match event {
             NIN_SELECT | NIN_KEYSELECT => self.toggle_flyout(Some(pt)),
             WM_CONTEXTMENU => self.context_menu(pt),
-            NIN_BALLOONUSERCLICK => self.show_flyout(None, false),
+            NIN_BALLOONUSERCLICK => match self.toast_url {
+                Some(url) => sys::open_url(url),
+                None => self.show_flyout(None, false),
+            },
             _ => {}
         }
     }
@@ -574,6 +719,7 @@ impl App {
             WM_SHOW_PANEL => self.show_flyout(None, false),
             WM_REAP => self.reap(),
             WM_LABEL_LAYOUT => self.label_layout(),
+            WM_LABEL_CLOCK => self.label_clock(HWND(wp.0 as _), lp.0 as i32),
             WM_POWERBROADCAST => {
                 // Resumed from sleep: the schedule may have changed meanwhile.
                 if wp.0 as u32 == PBT_APMRESUMEAUTOMATIC || wp.0 == 7 {
@@ -598,7 +744,7 @@ impl App {
             m if m == self.taskbar_created && m != 0 => {
                 // Explorer restarted: the icon and the taskbar text are gone with it.
                 self.tray.reset();
-                self.drop_label();
+                self.drop_labels();
                 self.update_tray();
             }
             _ => return None,
