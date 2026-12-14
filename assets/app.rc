@@ -1,0 +1,36 @@
+#pragma code_page(65001)
+
+// Application icon (also used for the settings window and notifications)
+1 ICON "app.ico"
+
+// Manifest: PerMonitorV2 DPI awareness, Common Controls v6, UTF-8, segment heap
+1 24 "app.manifest"
+
+1 VERSIONINFO
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "042204b0"
+        BEGIN
+            VALUE "CompanyName", "Svitlo"
+            VALUE "FileDescription", "Світло"
+            VALUE "FileVersion", "1.0.0"
+            VALUE "InternalName", "SvitloMonitor"
+            VALUE "LegalCopyright", "MIT License"
+            VALUE "OriginalFilename", "SvitloMonitor.exe"
+            VALUE "ProductName", "Світло — монітор відключень"
+            VALUE "ProductVersion", "1.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0422, 1200
+    END
+END

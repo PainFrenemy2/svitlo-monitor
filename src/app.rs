@@ -1,0 +1,575 @@
+//! Application state and the hidden host window that owns the tray icon, timers and the
+//! connection to the sync thread.
+//!
+//! Everything runs on the UI thread. Handlers can be re-entered through synchronous Win32
+//! calls (showing a window activates another, etc.), so windows are never freed inside a
+//! handler: they are hidden, destroyed via posted messages and reaped from the message loop.
+
+use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::mpsc::Sender;
+
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetTickCount64;
+use windows::Win32::UI::Shell::NIN_BALLOONUSERCLICK;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{PCWSTR, w};
+
+use crate::config::{self, Config};
+use crate::flyout::{self, Flyout};
+use crate::fmt;
+use crate::gfx::Gfx;
+use crate::kyiv::{self, Now};
+use crate::notify::{Notifier, Toast};
+use crate::providers::{self, AddrRow, LookupError, Verdict};
+use crate::schedule::{Plan, Power, QUEUES, status};
+use crate::settings::{self, Settings};
+use crate::sys;
+use crate::theme::{self, Palette};
+use crate::tray::{IconState, Tray, WM_TRAY};
+use crate::worker::{self, Cmd, Event, WM_WORKER};
+
+pub const HOST_CLASS: PCWSTR = w!("SvitloMonitorHost");
+pub const WM_SHOW_PANEL: u32 = WM_APP + 3;
+pub const WM_REAP: u32 = WM_APP + 4;
+
+const TIMER_TICK: usize = 1;
+const TIMER_PROMOTE: usize = 2;
+const TIMER_TOAST: usize = 3;
+
+const NIN_SELECT: u32 = 0x400;
+const NIN_KEYSELECT: u32 = 0x401;
+
+#[derive(Default)]
+pub struct SyncState {
+    /// A user-visible refresh is running (initial load or the refresh button).
+    pub busy: bool,
+    pub last_ok: Option<i64>,
+    pub error: Option<String>,
+    pub retry_at: Option<i64>,
+}
+
+pub struct App {
+    pub instance: HINSTANCE,
+    pub host: HWND,
+    pub cfg: Config,
+    pub plan: Plan,
+    pub sync: SyncState,
+    pub worker: Sender<Cmd>,
+    pub tray: Tray,
+    pub gfx: Gfx,
+    pub pal: &'static Palette,
+    pub flyout: Option<Box<Flyout>>,
+    pub settings: Option<Box<Settings>>,
+    pub flyout_hidden_at: u64,
+    pub lookup_seq: u32,
+    notifier: Notifier,
+    toasts: Vec<Toast>,
+    taskbar_created: u32,
+    started: u64,
+    promote_tries: u32,
+    background_lookup: bool,
+    trimmed: bool,
+}
+
+static APP: AtomicPtr<App> = AtomicPtr::new(std::ptr::null_mut());
+
+pub fn try_app() -> Option<&'static mut App> {
+    let p = APP.load(Ordering::Acquire);
+    // SAFETY: set once before the message loop, never freed; UI thread only.
+    (!p.is_null()).then(|| unsafe { &mut *p })
+}
+
+fn register_class(instance: HINSTANCE, name: PCWSTR, proc: WNDPROC, icon: bool) {
+    unsafe {
+        let (big, small) = if icon {
+            (
+                LoadImageW(Some(instance), PCWSTR(1 as _), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE).ok().map(|h| HICON(h.0)),
+                LoadImageW(
+                    Some(instance),
+                    PCWSTR(1 as _),
+                    IMAGE_ICON,
+                    GetSystemMetrics(SM_CXSMICON),
+                    GetSystemMetrics(SM_CYSMICON),
+                    LR_DEFAULTCOLOR,
+                )
+                .ok()
+                .map(|h| HICON(h.0)),
+            )
+        } else {
+            (None, None)
+        };
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: proc,
+            hInstance: instance,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hIcon: big.unwrap_or_default(),
+            hIconSm: small.unwrap_or_default(),
+            lpszClassName: name,
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+    }
+}
+
+/// Runs the tray app until the user quits.
+pub fn run(autostart: bool) {
+    unsafe {
+        let instance: HINSTANCE = GetModuleHandleW(None).map(Into::into).unwrap_or_default();
+        register_class(instance, HOST_CLASS, Some(host_proc), true);
+        register_class(instance, flyout::CLASS, Some(flyout::proc), true);
+        register_class(instance, settings::CLASS, Some(settings::proc), true);
+        sys::allow_dark_menus();
+
+        let Ok(host) = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            HOST_CLASS,
+            w!("Світло"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(instance),
+            None,
+        ) else {
+            return;
+        };
+        let Ok(gfx) = Gfx::new() else { return };
+
+        let (cfg, first_run) = match Config::load() {
+            Some(c) => (c, false),
+            None => (Config::default(), true),
+        };
+        let now = kyiv::now();
+        let mut plan = config::load_plan(&cfg.region).unwrap_or_default();
+        plan.prune(now.date);
+
+        let app = Box::new(App {
+            instance,
+            host,
+            plan,
+            sync: SyncState { busy: true, ..Default::default() },
+            worker: std::sync::mpsc::channel().0,
+            tray: Tray::new(host),
+            gfx,
+            pal: theme::app_palette(),
+            flyout: None,
+            settings: None,
+            flyout_hidden_at: 0,
+            lookup_seq: 0,
+            notifier: Notifier::default(),
+            toasts: Vec::new(),
+            taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
+            started: GetTickCount64(),
+            promote_tries: 0,
+            background_lookup: false,
+            trimmed: false,
+            cfg,
+        });
+        APP.store(Box::into_raw(app), Ordering::Release);
+        let app = try_app().unwrap();
+        app.worker = worker::spawn(host, &app.cfg.region);
+
+        if first_run {
+            app.cfg.save();
+            sys::set_autostart(true);
+        } else {
+            sys::refresh_autostart_path();
+        }
+        // Baselines, so start-up itself never produces notifications.
+        app.notifier.plan_updated(&app.plan, &app.cfg, &now);
+        app.notifier.tick(&app.plan, &app.cfg, &now);
+        app.tick();
+        if !app.cfg.tray_promoted {
+            SetTimer(Some(host), TIMER_PROMOTE, 3000, None);
+        }
+        if first_run {
+            app.open_settings();
+        } else if !autostart {
+            app.show_flyout(None, false);
+        }
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+impl App {
+    pub fn anim_time(&self) -> f32 {
+        (unsafe { GetTickCount64() }.saturating_sub(self.started)) as f32 / 1000.0
+    }
+
+    fn icon_state(&self, now: &Now) -> IconState {
+        let Some(q) = self.cfg.queue else { return IconState::Idle };
+        let st = status(&self.plan, q, now);
+        match st.power {
+            Power::Unknown => IconState::Idle,
+            Power::Off => IconState::Off,
+            Power::On => match st.next_off {
+                Some((start, _)) => {
+                    let secs = start * 60 - now.abs_sec();
+                    let min = ((secs + 59) / 60).max(1) as u32;
+                    if secs <= self.cfg.warn_min as i64 * 60 {
+                        // The last five minutes blink between orange and red.
+                        let alert = min <= 5 && (unsafe { GetTickCount64() } / 700) % 2 == 1;
+                        IconState::Soon { min, alert }
+                    } else {
+                        IconState::On
+                    }
+                }
+                None => IconState::On,
+            },
+        }
+    }
+
+    fn tooltip(&self, now: &Now) -> String {
+        let mut tip = match self.cfg.queue {
+            None => "Світло — оберіть свою чергу".to_string(),
+            Some(_) if self.plan.days.is_empty() => "Світло — завантаження графіка…".to_string(),
+            Some(q) => {
+                let st = status(&self.plan, q, now);
+                let at = |m: i64| fmt::when(m, now.date);
+                let left = |m: i64| fmt::countdown_min((m * 60 - now.abs_sec() + 59) / 60);
+                match st.power {
+                    Power::On => match st.next_off {
+                        Some((s, _)) => {
+                            format!("Світло є · черга {}\nВимкнення о {} (через {})", QUEUES[q], at(s), left(s))
+                        }
+                        None => format!("Світло є · черга {}\nВимкнень за графіком немає", QUEUES[q]),
+                    },
+                    Power::Off => match (st.until, st.until_known) {
+                        (Some(u), true) => {
+                            format!("Світла немає · черга {}\nПовернеться о {} (через {})", QUEUES[q], at(u), left(u))
+                        }
+                        _ => format!("Світла немає · черга {}", QUEUES[q]),
+                    },
+                    Power::Unknown => format!("Черга {} · графік на сьогодні невідомий", QUEUES[q]),
+                }
+            }
+        };
+        if self.sync.error.is_some() {
+            tip.push_str("\nНемає зв'язку з сервером графіків");
+        }
+        tip
+    }
+
+    pub fn update_tray(&mut self) {
+        let now = kyiv::now();
+        self.update_tray_at(&now);
+    }
+
+    fn update_tray_at(&mut self, now: &Now) {
+        let state = self.icon_state(now);
+        let tip = self.tooltip(now);
+        let dpi = sys::dpi_of(sys::primary_monitor());
+        self.tray.show(&self.gfx, state, &tip, dpi);
+    }
+
+    /// Minute tick (faster while the icon blinks): tray, notifications, daily chores.
+    pub fn tick(&mut self) {
+        let now = kyiv::now();
+        let toasts = self.notifier.tick(&self.plan, &self.cfg, &now);
+        for t in toasts {
+            self.queue_toast(t);
+        }
+        self.update_tray_at(&now);
+        self.recheck_address(&now);
+        let blinking = matches!(self.icon_state(&now), IconState::Soon { min, .. } if min <= 5);
+        let ms = if blinking {
+            700
+        } else {
+            let unix_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            (60_000 - unix_ms % 60_000) as u32 + 25
+        };
+        unsafe {
+            SetTimer(Some(self.host), TIMER_TICK, ms, None);
+        }
+    }
+
+    pub fn show_toast(&mut self, t: &Toast) {
+        let dpi = sys::dpi_of(sys::primary_monitor());
+        self.tray.toast(&self.gfx, &t.title, &t.body, t.icon, dpi);
+    }
+
+    /// Notifications are shown one by one, a few seconds apart.
+    fn queue_toast(&mut self, t: Toast) {
+        self.toasts.push(t);
+        if self.toasts.len() == 1 {
+            self.next_toast();
+        }
+    }
+
+    fn next_toast(&mut self) {
+        if self.toasts.is_empty() {
+            return;
+        }
+        let t = self.toasts.remove(0);
+        self.show_toast(&t);
+        if !self.toasts.is_empty() {
+            unsafe {
+                SetTimer(Some(self.host), TIMER_TOAST, 6000, None);
+            }
+        }
+    }
+
+    pub fn refresh_now(&mut self) {
+        self.sync.busy = true;
+        let _ = self.worker.send(Cmd::Refresh);
+        self.refresh_flyout();
+    }
+
+    pub fn set_queue(&mut self, q: Option<usize>, from_address: bool) {
+        self.cfg.queue = q;
+        self.cfg.queue_from_address = from_address && q.is_some();
+        self.cfg.save();
+        let now = kyiv::now();
+        self.notifier.reset();
+        self.notifier.plan_updated(&self.plan, &self.cfg, &now);
+        self.update_tray_at(&now);
+        self.refresh_flyout();
+        self.refresh_settings();
+    }
+
+    fn on_worker(&mut self, ev: Event) {
+        let now = kyiv::now();
+        match ev {
+            Event::Synced(f) => {
+                self.sync = SyncState { busy: false, last_ok: Some(now.unix), error: None, retry_at: None };
+                let days = self.plan.merge(f.days, now.date);
+                let changed =
+                    days != self.plan.days || f.notice != self.plan.notice || f.published != self.plan.published;
+                if changed {
+                    self.plan.days = days;
+                    self.plan.notice = f.notice;
+                    self.plan.published = f.published;
+                    self.plan.prune(now.date);
+                    config::save_plan(&self.plan, &self.cfg.region);
+                    for t in self.notifier.plan_updated(&self.plan, &self.cfg, &now) {
+                        self.queue_toast(t);
+                    }
+                }
+                self.tick();
+                self.refresh_flyout();
+                if changed {
+                    self.refresh_settings();
+                }
+                if !self.trimmed && self.flyout.is_none() && self.settings.is_none() {
+                    self.trimmed = true;
+                    sys::trim_memory();
+                }
+            }
+            Event::Failed { error, retry_secs } => {
+                self.sync.busy = false;
+                self.sync.error = Some(error);
+                self.sync.retry_at = (retry_secs > 0).then_some(now.unix + retry_secs as i64);
+                self.update_tray_at(&now);
+                self.refresh_flyout();
+            }
+            Event::Lookup { id: 0, result } => self.background_lookup_done(result),
+            Event::Lookup { id, result } => self.lookup_done(id, result),
+        }
+    }
+
+    /// Queues found by address are re-checked once a day: the operator sometimes moves
+    /// streets between queues.
+    fn recheck_address(&mut self, now: &Now) {
+        let c = &self.cfg;
+        if !c.queue_from_address
+            || c.city.is_empty()
+            || c.street.is_empty()
+            || self.background_lookup
+            || c.address_checked == now.date.iso()
+            || self.sync.last_ok.is_none()
+            || self.anim_time() < 120.0
+        {
+            return;
+        }
+        self.background_lookup = true;
+        self.cfg.address_checked = now.date.iso();
+        self.cfg.save();
+        let _ = self.worker.send(Cmd::Lookup { id: 0, city: self.cfg.city.clone(), street: self.cfg.street.clone() });
+    }
+
+    fn background_lookup_done(&mut self, result: Result<Vec<AddrRow>, LookupError>) {
+        self.background_lookup = false;
+        let Ok(rows) = result else { return };
+        if let Verdict::Queue(q) = providers::verdict(&rows, &self.cfg.house)
+            && self.cfg.queue != Some(q)
+        {
+            let old = self.cfg.queue.map_or("—", |o| QUEUES[o]);
+            self.set_queue(Some(q), true);
+            self.queue_toast(Toast {
+                title: format!("Ваша черга тепер {}", QUEUES[q]),
+                body: format!(
+                    "За даними обленерго для адреси {}, {} (раніше — {})",
+                    self.cfg.city, self.cfg.street, old
+                ),
+                icon: IconState::On,
+            });
+        }
+    }
+
+    fn reap(&mut self) {
+        unsafe {
+            if self.flyout.as_ref().is_some_and(|f| !IsWindow(Some(f.s.hwnd)).as_bool()) {
+                self.flyout = None;
+            }
+            if self.settings.as_ref().is_some_and(|s| !IsWindow(Some(s.s.hwnd)).as_bool()) {
+                self.settings = None;
+            }
+        }
+        if self.flyout.is_none() && self.settings.is_none() {
+            sys::trim_memory();
+        }
+    }
+
+    fn theme_changed(&mut self) {
+        let pal = theme::app_palette();
+        if !std::ptr::eq(pal, self.pal) {
+            self.pal = pal;
+            sys::flush_menu_themes();
+            if self.flyout_visible() {
+                self.hide_flyout();
+            }
+            self.settings_theme_changed();
+        }
+        self.update_tray();
+    }
+
+    fn context_menu(&mut self, pt: POINT) {
+        unsafe {
+            let Ok(menu) = CreatePopupMenu() else { return };
+            let items: [(usize, PCWSTR); 7] = [
+                (1, w!("Відкрити панель")),
+                (2, w!("Оновити графік")),
+                (0, PCWSTR::null()),
+                (3, w!("Налаштування…")),
+                (4, w!("Графік на сайті обленерго")),
+                (0, PCWSTR::null()),
+                (5, w!("Вийти")),
+            ];
+            for (id, label) in items {
+                let flags = if id == 0 { MF_SEPARATOR } else { MF_STRING };
+                let _ = AppendMenuW(menu, flags, id, label);
+            }
+            let _ = SetMenuDefaultItem(menu, 1, 0);
+            let _ = SetForegroundWindow(self.host);
+            let cmd = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0, pt.x, pt.y, self.host, None);
+            let _ = PostMessageW(Some(self.host), WM_NULL, WPARAM(0), LPARAM(0));
+            let _ = DestroyMenu(menu);
+            match cmd.0 {
+                1 => self.show_flyout(Some(pt), false),
+                2 => self.refresh_now(),
+                3 => self.open_settings(),
+                4 => sys::open_url(providers::site_url(&self.cfg.region)),
+                5 => self.quit(),
+                _ => {}
+            }
+        }
+    }
+
+    fn quit(&mut self) {
+        self.cfg.save();
+        let _ = self.worker.send(Cmd::Quit);
+        self.tray.remove();
+        unsafe {
+            if let Some(s) = self.settings.as_ref() {
+                let _ = DestroyWindow(s.s.hwnd);
+            }
+            if let Some(f) = self.flyout.as_ref() {
+                let _ = DestroyWindow(f.s.hwnd);
+            }
+            PostQuitMessage(0);
+        }
+    }
+
+    fn on_tray(&mut self, wp: WPARAM, lp: LPARAM) {
+        let event = (lp.0 & 0xFFFF) as u32;
+        let pt = POINT { x: (wp.0 & 0xFFFF) as i16 as i32, y: ((wp.0 >> 16) & 0xFFFF) as i16 as i32 };
+        match event {
+            NIN_SELECT | NIN_KEYSELECT => self.toggle_flyout(Some(pt)),
+            WM_CONTEXTMENU => self.context_menu(pt),
+            NIN_BALLOONUSERCLICK => self.show_flyout(None, false),
+            _ => {}
+        }
+    }
+
+    fn host_msg(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        match msg {
+            WM_TRAY => self.on_tray(wp, lp),
+            WM_TIMER => match wp.0 {
+                TIMER_TICK => self.tick(),
+                TIMER_PROMOTE => {
+                    self.promote_tries += 1;
+                    if sys::promote_tray_icon() || self.promote_tries >= 10 {
+                        self.cfg.tray_promoted = true;
+                        self.cfg.save();
+                        unsafe {
+                            let _ = KillTimer(Some(self.host), TIMER_PROMOTE);
+                        }
+                    }
+                }
+                TIMER_TOAST => {
+                    unsafe {
+                        let _ = KillTimer(Some(self.host), TIMER_TOAST);
+                    }
+                    self.next_toast();
+                }
+                _ => {}
+            },
+            WM_SHOW_PANEL => self.show_flyout(None, false),
+            WM_REAP => self.reap(),
+            WM_POWERBROADCAST => {
+                // Resumed from sleep: the schedule may have changed meanwhile.
+                if wp.0 as u32 == PBT_APMRESUMEAUTOMATIC || wp.0 == 7 {
+                    let _ = self.worker.send(Cmd::Refresh);
+                    self.tick();
+                }
+                return Some(LRESULT(1));
+            }
+            WM_SETTINGCHANGE => {
+                let what = PCWSTR(lp.0 as *const u16);
+                if !what.is_null() && unsafe { what.to_string() }.is_ok_and(|s| s == "ImmersiveColorSet") {
+                    self.theme_changed();
+                }
+            }
+            WM_DISPLAYCHANGE | WM_DPICHANGED => self.update_tray(),
+            WM_ENDSESSION => self.cfg.save(),
+            m if m == self.taskbar_created && m != 0 => {
+                self.tray.reset();
+                self.update_tray();
+            }
+            _ => return None,
+        }
+        Some(LRESULT(0))
+    }
+}
+
+unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        if msg == WM_WORKER {
+            let ev = Box::from_raw(lp.0 as *mut Event);
+            if let Some(app) = try_app() {
+                app.on_worker(*ev);
+            }
+            return LRESULT(0);
+        }
+        if let Some(app) = try_app()
+            && let Some(r) = app.host_msg(msg, wp, lp)
+        {
+            return r;
+        }
+        DefWindowProcW(hwnd, msg, wp, lp)
+    }
+}

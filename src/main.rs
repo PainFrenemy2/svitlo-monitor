@@ -1,0 +1,64 @@
+//! Світло — a tray monitor of Ukrainian power-outage schedules.
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
+mod app;
+mod config;
+mod flyout;
+mod fmt;
+mod gfx;
+mod grid;
+mod json;
+mod kyiv;
+mod net;
+mod notify;
+mod providers;
+mod schedule;
+mod settings;
+mod snapshot;
+mod sys;
+mod theme;
+mod tray;
+mod ui;
+mod win;
+mod worker;
+
+use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, LPARAM, WPARAM};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, PostMessageW,
+};
+use windows::core::{PCWSTR, w};
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+
+    if let Some(i) = args.iter().position(|a| a == "--snapshot") {
+        let dir = args.get(i + 1).map(String::as_str).unwrap_or("snapshots");
+        if let Err(e) = snapshot::run(std::path::Path::new(dir)) {
+            eprintln!("snapshot: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    // One instance per user session; a second launch just opens the panel.
+    let _mutex = unsafe { CreateMutexW(None, true, w!("Local\\SvitloMonitor.SingleInstance.v1")) };
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        unsafe {
+            if let Ok(h) = FindWindowW(app::HOST_CLASS, PCWSTR::null()) {
+                // Let the running instance bring its panel to the front.
+                let mut pid = 0;
+                GetWindowThreadProcessId(h, Some(&mut pid));
+                let _ = AllowSetForegroundWindow(pid);
+                let _ = PostMessageW(Some(h), app::WM_SHOW_PANEL, WPARAM(0), LPARAM(0));
+            }
+        }
+        return;
+    }
+
+    app::run(args.iter().any(|a| a == "--autostart"));
+}
