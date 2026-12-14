@@ -1,5 +1,6 @@
-//! Settings window: your queue (pick it or find it by address), notifications, panel
-//! placement and autostart. Every change applies at once; there is no "Save" button.
+//! Settings window: your queues (pick them or find one by address), notifications, panel
+//! placement, the taskbar text and autostart. Every change applies at once; there is no
+//! "Save" button.
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -14,7 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, PCWSTR, w};
 
 use crate::app::{App, WM_REAP, try_app};
-use crate::config::{Config, WARN_CHOICES};
+use crate::config::{AddrOutcome, Config, MAX_QUEUES, WARN_CHOICES};
 use crate::fmt;
 use crate::gfx::{Align, Font, Rect, glyph};
 use crate::kyiv::Now;
@@ -28,7 +29,7 @@ use crate::worker::Cmd;
 
 pub const CLASS: PCWSTR = w!("SvitloMonitorSettings");
 pub const W: f32 = 720.0;
-pub const H: f32 = 600.0;
+pub const H: f32 = 640.0;
 
 const WM_EDIT_ENTER: u32 = WM_APP + 20;
 const WM_EDIT_TAB: u32 = WM_APP + 21;
@@ -41,6 +42,7 @@ pub const REPO: &str = "https://github.com/PainFrenemy2/svitlo-monitor";
 pub enum Hit {
     Region,
     Queue(usize),
+    OnlyQueue(usize),
     Field(usize),
     Find,
     OpenLookup,
@@ -52,6 +54,7 @@ pub enum Hit {
     TestToast,
     Monitor,
     ShowWhere,
+    Label,
     Autostart,
     Site,
     Source,
@@ -60,7 +63,7 @@ pub enum Hit {
 pub enum Lookup {
     Idle,
     Busy,
-    Found { rows: Vec<AddrRow>, verdict: Verdict },
+    Found { rows: Vec<AddrRow>, verdict: Verdict, outcome: Option<AddrOutcome> },
     Blocked,
     Failed(String),
     Invalid(&'static str),
@@ -77,7 +80,7 @@ const IW: f32 = LW - 40.0;
 const FIELDS_Y: f32 = 360.0;
 const RESULTS_Y: f32 = 452.0;
 const ROW_H: f32 = 27.0;
-const VISIBLE_ROWS: usize = 4;
+const VISIBLE_ROWS: usize = 5;
 
 fn field_rect(i: usize) -> Rect {
     match i {
@@ -139,9 +142,10 @@ fn queue_card(ui: &mut Ui<Hit>, m: &Model) {
     let p = ui.p;
     let cfg = m.cfg;
     ui.card(Rect::new(LX, 24.0, LW, H - 48.0));
-    ui.text("Ваша черга", Rect::new(IX, 42.0, IW, 26.0), Font::display(18.0, 600), p.text, Align::Start);
+    let title = if cfg.queues.len() > 1 { "Ваші черги" } else { "Ваша черга" };
+    ui.text(title, Rect::new(IX, 42.0, IW, 26.0), Font::display(18.0, 600), p.text, Align::Start);
     ui.text(
-        "Від неї залежать значок у треї, панель і сповіщення",
+        "Можна позначити кілька — наприклад, дім і роботу",
         Rect::new(IX, 70.0, IW, 18.0),
         SMALL,
         p.text2,
@@ -152,19 +156,33 @@ fn queue_card(ui: &mut Ui<Hit>, m: &Model) {
     let region = providers::region(&cfg.region);
     ui.dropdown(region_rect(), &format!("{} · {}", region.name, region.company), Hit::Region);
 
-    ui.text("Підчерга", Rect::new(IX, 168.0, IW, 16.0), SMALL, p.text2, Align::Start);
+    ui.text(
+        "Підчерга — натисніть, щоб додати або прибрати",
+        Rect::new(IX, 168.0, IW, 16.0),
+        SMALL,
+        p.text2,
+        Align::Start,
+    );
     let cw = (IW - 5.0 * 8.0) / 6.0;
     for (qi, name) in QUEUES.iter().enumerate() {
         let col = qi / 2;
         let row = qi % 2;
         let r = Rect::new(IX + col as f32 * (cw + 8.0), 188.0 + row as f32 * 40.0, cw, 32.0);
-        ui.chip(r, name, cfg.queue == Some(qi), Hit::Queue(qi));
+        ui.chip(r, name, cfg.queues.contains(&qi), Hit::Queue(qi));
     }
 
     // What the chosen queue means today: immediate feedback for the choice.
-    let preview = match cfg.queue {
-        None => "Оберіть підчергу або знайдіть її за адресою нижче".to_string(),
-        Some(q) => match m.plan.mask(m.now.date, q) {
+    let preview = match cfg.queues.as_slice() {
+        [] => "Оберіть підчергу або знайдіть її за адресою нижче".to_string(),
+        qs @ [_, _, ..] => {
+            let names = qs.iter().map(|&q| QUEUES[q]).collect::<Vec<_>>().join(", ");
+            if qs.len() >= MAX_QUEUES {
+                format!("Стежимо за: {names} — це максимум")
+            } else {
+                format!("Стежимо за: {names}")
+            }
+        }
+        &[q] => match m.plan.mask(m.now.date, q) {
             Some(mask) => {
                 let iv = intervals(mask);
                 if iv.is_empty() {
@@ -236,8 +254,27 @@ fn lookup_status(ui: &mut Ui<Hit>, m: &Model, r: Rect) {
             );
             return;
         }
-        Lookup::Found { rows, verdict } => match verdict {
-            Verdict::Queue(q) => (Some(glyph::CHECK), p.green, format!("Знайдено й обрано чергу {}", QUEUES[*q])),
+        Lookup::Found { rows, verdict, outcome } => match verdict {
+            Verdict::Queue(q) => {
+                let q = *q;
+                let text = match outcome {
+                    Some(AddrOutcome::Added) => format!("Знайдено чергу {} — додано", QUEUES[q]),
+                    Some(AddrOutcome::Replaced(old)) => {
+                        format!("Черга адреси тепер {} (була {})", QUEUES[q], QUEUES[*old])
+                    }
+                    Some(AddrOutcome::Already) => format!("Знайдено: черга {} — вже обрана", QUEUES[q]),
+                    _ => format!("Знайдено й обрано чергу {}", QUEUES[q]),
+                };
+                if m.cfg.queues.len() > 1 && m.cfg.queues.contains(&q) {
+                    // Found while other queues are watched: offer to keep only this one.
+                    ui.icon(glyph::CHECK, Rect::new(r.x, r.y, 16.0, 18.0), 12.0, p.green);
+                    ui.text(&text, Rect::new(r.x + 22.0, r.y, r.w - 22.0, 18.0), SMALL, p.green, Align::Start);
+                    let label = format!("Стежити лише за {}", QUEUES[q]);
+                    ui.link(r.x + 22.0, r.y + 18.0, 18.0, &label, None, Hit::OnlyQueue(q), false);
+                    return;
+                }
+                (Some(glyph::CHECK), p.green, text)
+            }
             Verdict::NotInvolved => (Some(glyph::INFO), p.text2, "Адреса не входить у графіки відключень".into()),
             Verdict::Ambiguous => {
                 let what = if m.cfg.house.trim().is_empty() {
@@ -276,8 +313,7 @@ fn lookup_results(ui: &mut Ui<Hit>, m: &Model) {
             let first = m.scroll.min(rows.len().saturating_sub(VISIBLE_ROWS));
             for (k, (i, row)) in rows.iter().enumerate().skip(first).take(VISIBLE_ROWS).enumerate() {
                 let r = Rect::new(area.x - 6.0, area.y + k as f32 * ROW_H, area.w + 12.0, ROW_H - 3.0);
-                let selected = row.queue.is_some()
-                    && row.queue == m.cfg.queue
+                let selected = row.queue.is_some_and(|q| m.cfg.queues.contains(&q))
                     && providers::house_matches(&row.houses, &m.cfg.house);
                 if row.queue.is_some() {
                     ui.zone(r, Hit::Result(i));
@@ -393,17 +429,19 @@ fn panel_card(ui: &mut Ui<Hit>, m: &Model) {
     let p = ui.p;
     let x = RX + 20.0;
     let w = RW - 40.0;
-    ui.card(Rect::new(RX, 296.0, RW, 184.0));
+    ui.card(Rect::new(RX, 296.0, RW, 236.0));
     ui.text("Панель", Rect::new(x, 314.0, w, 26.0), Font::display(18.0, 600), p.text, Align::Start);
     ui.text("Відкривати на моніторі", Rect::new(x, 346.0, w, 16.0), SMALL, p.text2, Align::Start);
     ui.dropdown(monitor_rect(), &monitor_choice(m.cfg, m.monitors), Hit::Monitor);
     ui.link(x + 6.0, 404.0, 26.0, "Показати, де відкриється", Some(glyph::MONITOR), Hit::ShowWhere, false);
-    toggle_row(ui, 444.0, "Запускати з Windows", m.autostart, Hit::Autostart);
+    toggle_row(ui, 444.0, "Напис на панелі завдань", m.cfg.taskbar_label, Hit::Label);
+    ui.text("стан і час біля годинника", Rect::new(x, 466.0, w - 50.0, 16.0), CAPTION, p.text3, Align::Start);
+    toggle_row(ui, 496.0, "Запускати з Windows", m.autostart, Hit::Autostart);
 }
 
 fn about(ui: &mut Ui<Hit>) {
     let p = ui.p;
-    let y = 500.0;
+    let y = 552.0;
     if let Some(c) = ui.canvas() {
         c.logo(RX + 4.0, y + 2.0, 28.0);
     }
@@ -657,6 +695,11 @@ impl App {
             SetTimer(Some(s.s.hwnd), TIMER_ANIM, 33, None);
         }
         s.s.invalidate();
+        // Another address: its queue will be added next to the old address's queue.
+        let same = |a: &str, b: &str| a.trim().to_lowercase() == b.trim().to_lowercase();
+        if !(same(&city, &self.cfg.city) && same(&street, &self.cfg.street) && same(&house, &self.cfg.house)) {
+            self.cfg.addr_queue = None;
+        }
         self.cfg.city = city.clone();
         self.cfg.street = street.clone();
         self.cfg.house = house;
@@ -672,11 +715,11 @@ impl App {
         let state = match result {
             Ok(rows) => {
                 let v = verdict(&rows, &self.cfg.house);
-                if let Verdict::Queue(q) = v {
-                    self.cfg.address_checked = crate::kyiv::now().date.iso();
-                    self.set_queue(Some(q), true);
-                }
-                Lookup::Found { rows, verdict: v }
+                let outcome = match v {
+                    Verdict::Queue(q) => Some(self.apply_address_queue(q)),
+                    _ => None,
+                };
+                Lookup::Found { rows, verdict: v, outcome }
             }
             Err(LookupError::Blocked) => Lookup::Blocked,
             Err(LookupError::Other(e)) => Lookup::Failed(e),
@@ -718,10 +761,17 @@ impl App {
         let Some(hwnd) = self.settings.as_ref().map(|s| s.s.hwnd) else { return };
         match hit {
             Hit::Queue(q) => {
-                if self.cfg.queue != Some(q) {
-                    self.set_queue(Some(q), false);
+                let mut qs = self.cfg.queues.clone();
+                match qs.iter().position(|&x| x == q) {
+                    Some(i) => {
+                        qs.remove(i);
+                    }
+                    None if qs.len() < MAX_QUEUES => qs.push(q),
+                    None => return,
                 }
+                self.set_queues(qs);
             }
+            Hit::OnlyQueue(q) => self.set_queues(vec![q]),
             Hit::Field(i) => {
                 if let Some(s) = self.settings.as_ref() {
                     unsafe {
@@ -737,7 +787,14 @@ impl App {
                     _ => None,
                 };
                 if let Some(q) = q {
-                    self.set_queue(Some(q), true);
+                    // The user points at their address's row.
+                    let outcome = self.apply_address_queue(q);
+                    if let Some(Lookup::Found { outcome: o, verdict, .. }) =
+                        self.settings.as_mut().map(|s| &mut s.lookup)
+                    {
+                        *o = Some(outcome);
+                        *verdict = Verdict::Queue(q);
+                    }
                 }
             }
             Hit::Warn => {
@@ -779,7 +836,7 @@ impl App {
                         self.sync = Default::default();
                         self.sync.busy = true;
                         let _ = self.worker.send(Cmd::SetRegion(id.to_string()));
-                        self.set_queue(None, false);
+                        self.set_queues(Vec::new());
                     }
                 }
             }
@@ -804,6 +861,11 @@ impl App {
                 }
             }
             Hit::ShowWhere => self.show_flyout(None, true),
+            Hit::Label => {
+                self.cfg.taskbar_label = !self.cfg.taskbar_label;
+                self.cfg.save();
+                self.update_tray();
+            }
             Hit::Autostart => {
                 if let Some(s) = self.settings.as_mut() {
                     sys::set_autostart(!s.autostart);

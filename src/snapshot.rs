@@ -6,8 +6,9 @@ use std::path::Path;
 use crate::app::SyncState;
 use crate::config::Config;
 use crate::flyout::{self, View};
-use crate::gfx::{Canvas, Gfx};
+use crate::gfx::{Align, Canvas, Font, Gfx, Rect};
 use crate::kyiv::{Date, Now};
+use crate::label;
 use crate::providers::{self, AddrRow, Verdict};
 use crate::schedule::{DayPlan, Plan};
 use crate::settings::{self, Lookup};
@@ -129,11 +130,13 @@ fn render_to_png<H: Copy + PartialEq>(
 struct Shot {
     name: &'static str,
     dark: bool,
-    queue: Option<usize>,
+    queues: &'static [usize],
     at: (u32, u32),
     view: View,
     hover: Option<(flyout::Hit, f32, f32)>,
     empty: bool,
+    /// Squeezed for a short screen.
+    compact: bool,
 }
 
 fn panel(g: &Gfx, dir: &Path, s: &Shot) -> Result<(), String> {
@@ -143,7 +146,7 @@ fn panel(g: &Gfx, dir: &Path, s: &Shot) -> Result<(), String> {
     let sync = SyncState { busy: s.empty, last_ok: (!s.empty).then_some(now.unix - 25), error: None, retry_at: None };
     let m = flyout::Model {
         plan: &plan,
-        queue: s.queue,
+        queues: s.queues,
         region: providers::region("volyn"),
         now,
         sync: &sync,
@@ -151,6 +154,7 @@ fn panel(g: &Gfx, dir: &Path, s: &Shot) -> Result<(), String> {
         day: 0,
         warn_min: 30,
         t: 0.4,
+        compact: s.compact,
     };
     let mut probe = Ui::new(None, g, p);
     let h = flyout::paint(&mut probe, &m).ceil();
@@ -163,11 +167,11 @@ fn panel(g: &Gfx, dir: &Path, s: &Shot) -> Result<(), String> {
     })
 }
 
-fn settings_shot(g: &Gfx, dir: &Path, name: &str, dark: bool) -> Result<(), String> {
+fn settings_shot(g: &Gfx, dir: &Path, name: &str, dark: bool, queues: &[usize]) -> Result<(), String> {
     let p = if dark { &DARK } else { &LIGHT };
     let plan = sample_plan();
     let cfg = Config {
-        queue: Some(4),
+        queues: queues.to_vec(),
         city: "Луцьк".into(),
         street: "Шевченка".into(),
         house: "26а".into(),
@@ -187,7 +191,9 @@ fn settings_shot(g: &Gfx, dir: &Path, name: &str, dark: bool) -> Result<(), Stri
         row("13, 13 А, 13А", Some(0)),
         row("14, 18, 9", Some(6)),
     ];
-    let lookup = Lookup::Found { rows, verdict: Verdict::Queue(4) };
+    let outcome =
+        if queues.len() > 1 { crate::config::AddrOutcome::Added } else { crate::config::AddrOutcome::Selected };
+    let lookup = Lookup::Found { rows, verdict: Verdict::Queue(4), outcome: Some(outcome) };
     let m = settings::Model {
         cfg: &cfg,
         plan: &plan,
@@ -211,80 +217,184 @@ pub fn run(dir: &Path) -> Result<(), String> {
         Shot {
             name: "panel-dark",
             dark: true,
-            queue: Some(4),
+            queues: &[4],
             at: (16, 48),
             view: View::Mine,
             hover: None,
             empty: false,
+            compact: false,
         },
         Shot {
             name: "panel-light",
             dark: false,
-            queue: Some(4),
+            queues: &[4],
             at: (16, 48),
             view: View::Mine,
             hover: None,
             empty: false,
+            compact: false,
         },
         Shot {
             name: "panel-soon",
             dark: true,
-            queue: Some(4),
+            queues: &[4],
             at: (18, 7),
             view: View::Mine,
             hover: None,
             empty: false,
+            compact: false,
         },
         Shot {
             name: "panel-off",
             dark: true,
-            queue: Some(4),
+            queues: &[4],
             at: (19, 42),
             view: View::Mine,
             hover: Some((flyout::Hit::Timeline(1), 196.0, 430.0)),
             empty: false,
+            compact: false,
         },
         Shot {
             name: "panel-night",
             dark: true,
-            queue: Some(4),
+            queues: &[4],
             at: (23, 15),
             view: View::Mine,
             hover: None,
             empty: false,
+            compact: false,
+        },
+        Shot {
+            name: "panel-multi",
+            dark: true,
+            queues: &[3, 4, 9],
+            at: (18, 7),
+            view: View::Mine,
+            hover: None,
+            empty: false,
+            compact: false,
+        },
+        Shot {
+            name: "panel-multi-light",
+            dark: false,
+            queues: &[3, 4, 9],
+            at: (18, 7),
+            view: View::Mine,
+            hover: None,
+            empty: false,
+            compact: false,
+        },
+        Shot {
+            name: "panel-multi-compact",
+            dark: true,
+            queues: &[3, 4, 9],
+            at: (18, 7),
+            view: View::Mine,
+            hover: None,
+            empty: false,
+            compact: true,
         },
         Shot {
             name: "panel-all",
             dark: true,
-            queue: Some(4),
+            queues: &[4],
             at: (16, 48),
             view: View::All,
             hover: None,
             empty: false,
+            compact: false,
         },
         Shot {
             name: "panel-noqueue",
             dark: false,
-            queue: None,
+            queues: &[],
             at: (16, 48),
             view: View::Mine,
             hover: None,
             empty: false,
+            compact: false,
         },
         Shot {
             name: "panel-loading",
             dark: true,
-            queue: Some(4),
+            queues: &[4],
             at: (16, 48),
             view: View::Mine,
             hover: None,
             empty: true,
+            compact: false,
         },
     ];
     for s in &shots {
         panel(&g, dir, s)?;
     }
-    settings_shot(&g, dir, "settings-dark", true)?;
-    settings_shot(&g, dir, "settings-light", false)?;
+    settings_shot(&g, dir, "settings-dark", true, &[4])?;
+    settings_shot(&g, dir, "settings-light", false, &[4])?;
+    settings_shot(&g, dir, "settings-multi", true, &[4, 9])?;
+    let plan = sample_plan();
+    let d = Date::new(2026, 12, 14);
+    let strips: [Strip; 8] = [
+        ("taskbar-calm", false, &[4], (16, 48), false),
+        ("taskbar-soon", false, &[4], (18, 7), false),
+        ("taskbar-alert", false, &[4], (18, 27), true),
+        ("taskbar-off", false, &[4], (19, 42), false),
+        ("taskbar-multi", false, &[3, 4, 9], (18, 7), false),
+        ("taskbar-many", false, &[0, 1, 2, 3, 4, 9], (18, 7), false),
+        ("taskbar-calm-light", true, &[4], (16, 48), false),
+        ("taskbar-multi-light", true, &[3, 4, 9], (18, 7), false),
+    ];
+    for (name, light, queues, (hh, mm), blink) in strips {
+        let now = Now::at(d, hh, mm);
+        let content = label::content(&plan, queues, &now, 30, false);
+        taskbar_strip(&g, &dir.join(format!("{name}.png")), light, &content, &fmt_clock(hh, mm), blink)?;
+    }
     Ok(())
+}
+
+/// A taskbar shot: file name, light taskbar, watched queues, time, blink phase.
+type Strip = (&'static str, bool, &'static [usize], (u32, u32), bool);
+
+fn fmt_clock(hh: u32, mm: u32) -> String {
+    format!("{hh:02}:{mm:02}")
+}
+
+/// The taskbar text as it sits on a Windows 11 taskbar, left of a simplified tray.
+fn taskbar_strip(
+    g: &Gfx,
+    path: &Path,
+    light: bool,
+    content: &label::Content,
+    clock: &str,
+    blink: bool,
+) -> Result<(), String> {
+    let (w, h) = (600.0f32, 48.0f32);
+    let (pw, ph) = ((w * SCALE) as u32, (h * SCALE) as u32);
+    let off = g.offscreen(pw, ph, 96.0 * SCALE).map_err(|e| e.to_string())?;
+    let c = Canvas::new(&off.rt, g).map_err(|e| e.to_string())?;
+    unsafe { off.rt.BeginDraw() };
+    let (bg, edge, fg) = if light {
+        (Color::hex(0xEEF0F3), Color::hex(0xD9DCE1), Color::hex(0x1B1B1B))
+    } else {
+        (Color::hex(0x1C1F26), Color::hex(0x2E323B), Color::hex(0xFFFFFF))
+    };
+    c.fill(Rect::new(0.0, 0.0, w, h), bg);
+    c.fill(Rect::new(0.0, 0.0, w, 1.0), edge);
+    // Tray: chevron, keyboard layout, network, volume, clock.
+    let mut x = w - 8.0;
+    let (cw, _) = g.measure("14.12.2026", Font::text(12.0));
+    x -= cw + 12.0;
+    c.text(clock, Rect::new(x, 7.5, cw + 4.0, 16.0), Font::text(12.0), fg, Align::End, Align::Center);
+    c.text("14.12.2026", Rect::new(x, 24.5, cw + 4.0, 16.0), Font::text(12.0), fg, Align::End, Align::Center);
+    for gl in ['\u{E767}', '\u{E701}'] {
+        x -= 28.0;
+        c.icon(gl, Rect::new(x, 0.0, 28.0, h), 15.0, fg);
+    }
+    x -= 40.0;
+    c.text("УКР", Rect::new(x, 0.0, 36.0, h), Font::text(12.0), fg, Align::Center, Align::Center);
+    x -= 30.0;
+    c.icon('\u{E70E}', Rect::new(x, 0.0, 26.0, h), 11.0, fg);
+    let lw = label::draw(None, g, content, 0.0, 0.0, h, light, false, blink);
+    label::draw(Some(&c), g, content, x - 2.0 - lw, 0.0, h, light, false, blink);
+    unsafe { off.rt.EndDraw(None, None) }.map_err(|e| e.to_string())?;
+    save_png(path, pw, ph, &off.pixels().map_err(|e| e.to_string())?)
 }

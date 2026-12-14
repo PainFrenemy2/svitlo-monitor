@@ -14,16 +14,16 @@ pub struct Toast {
     pub icon: IconState,
 }
 
-/// Queue and per-day masks the change toasts compare against.
-type Baseline = (usize, Vec<(Date, Option<u64>)>);
+/// Masks of the watched queues for today and tomorrow, as of the previous update.
+type Baseline = Vec<(usize, Date, Option<u64>)>;
 
 #[derive(Default)]
 pub struct Notifier {
-    /// Power state and its start at the previous tick.
-    last: Option<(usize, Power)>,
-    /// Start of the outage we already warned about.
-    warned: Option<i64>,
-    /// The user's masks as of the previous schedule update.
+    /// Power state of each watched queue at the previous tick.
+    last: Vec<(usize, Power)>,
+    /// Outages already warned about: (queue, start).
+    warned: Vec<(usize, i64)>,
+    /// What the change notifications compare against.
     baseline: Option<Baseline>,
 }
 
@@ -40,116 +40,146 @@ fn day_summary(q: usize, mask: u64) -> String {
     }
 }
 
+fn summaries(list: &[(usize, u64)]) -> String {
+    list.iter().map(|&(q, m)| day_summary(q, m)).collect::<Vec<_>>().join("\n")
+}
+
 impl Notifier {
-    /// Forget history (queue changed): the next calls only set a new baseline.
+    /// The watched queues changed: the next schedule update only sets a new baseline.
+    /// (Warnings already shown are remembered, so they are not repeated.)
     pub fn reset(&mut self) {
-        *self = Notifier::default();
+        self.baseline = None;
     }
 
     pub fn tick(&mut self, plan: &Plan, cfg: &Config, now: &Now) -> Vec<Toast> {
         let mut out = Vec::new();
-        let Some(q) = cfg.queue else {
-            self.last = None;
-            return out;
-        };
-        let st = status(plan, q, now);
+        let multi = cfg.queues.len() > 1;
+        // With several queues the title says which one, so toasts are told apart at a glance.
+        let titled = |q: usize, t: &str| if multi { format!("Черга {} · {t}", QUEUES[q]) } else { t.to_string() };
         let now_min = now.abs_min();
-
-        if cfg.warn
-            && st.power == Power::On
-            && let Some((start, end)) = st.next_off
-        {
-            let secs = start * 60 - now.abs_sec();
-            if secs > 0 && secs <= cfg.warn_min as i64 * 60 && self.warned != Some(start) {
-                self.warned = Some(start);
-                let mins = (secs + 59) / 60;
-                let body = match end {
-                    Some(e) => format!(
-                        "Черга {} · {}–{} ({})",
-                        QUEUES[q],
-                        fmt::when(start, now.date),
-                        fmt::when(e, now.date),
-                        fmt::span((e - start) as u32)
-                    ),
-                    None => format!("Черга {} · з {}", QUEUES[q], fmt::when(start, now.date)),
-                };
-                out.push(Toast {
-                    title: format!("Через {} вимкнуть світло", fmt::countdown_min(mins)),
-                    body,
-                    icon: IconState::Soon { min: mins as u32, alert: false },
-                });
-            }
-        }
-
-        if let Some((lq, prev)) = self.last
-            && lq == q
-            && prev != st.power
-            && st.since.is_some_and(|s| now_min - s < FRESH_MIN)
-        {
-            match (prev, st.power) {
-                (Power::On, Power::Off) if cfg.warn => {
-                    let body = match (st.until, st.until_known) {
-                        (Some(u), true) => format!("Світло має повернутися о {}", fmt::when(u, now.date)),
-                        _ => "Час повернення ще невідомий — стежте за графіком".to_string(),
+        let mut last = Vec::with_capacity(cfg.queues.len());
+        for &q in &cfg.queues {
+            let st = status(plan, q, now);
+            if cfg.warn
+                && st.power == Power::On
+                && let Some((start, end)) = st.next_off
+            {
+                let secs = start * 60 - now.abs_sec();
+                if secs > 0 && secs <= cfg.warn_min as i64 * 60 && !self.warned.contains(&(q, start)) {
+                    self.warned.retain(|&(wq, _)| wq != q);
+                    self.warned.push((q, start));
+                    let mins = (secs + 59) / 60;
+                    let body = match end {
+                        Some(e) => format!(
+                            "Черга {} · {}–{} ({})",
+                            QUEUES[q],
+                            fmt::when(start, now.date),
+                            fmt::when(e, now.date),
+                            fmt::span((e - start) as u32)
+                        ),
+                        None => format!("Черга {} · з {}", QUEUES[q], fmt::when(start, now.date)),
                     };
                     out.push(Toast {
-                        title: "Вимкнення світла за графіком".into(), body, icon: IconState::Off
+                        title: titled(q, &format!("Через {} вимкнуть світло", fmt::countdown_min(mins))),
+                        body,
+                        icon: IconState::Soon { min: mins as u32, alert: false },
                     });
                 }
-                (Power::Off, Power::On) if cfg.notify_return => {
-                    let body = match st.next_off {
-                        Some((s, _)) => format!("Наступне вимкнення — {}", fmt::when(s, now.date)),
-                        None => "Наступних вимкнень у графіку немає".to_string(),
-                    };
-                    out.push(Toast {
-                        title: "Світло має повернутися".into(), body, icon: IconState::On
-                    });
-                }
-                _ => {}
             }
+
+            let prev = self.last.iter().find(|(lq, _)| *lq == q).map(|&(_, p)| p);
+            if let Some(prev) = prev
+                && prev != st.power
+                && st.since.is_some_and(|s| now_min - s < FRESH_MIN)
+            {
+                match (prev, st.power) {
+                    (Power::On, Power::Off) if cfg.warn => {
+                        let body = match (st.until, st.until_known) {
+                            (Some(u), true) => {
+                                format!("Черга {} · світло має повернутися о {}", QUEUES[q], fmt::when(u, now.date))
+                            }
+                            _ => format!("Черга {} · час повернення ще невідомий", QUEUES[q]),
+                        };
+                        out.push(Toast {
+                            title: titled(q, "Вимкнення світла за графіком"),
+                            body,
+                            icon: IconState::Off,
+                        });
+                    }
+                    (Power::Off, Power::On) if cfg.notify_return => {
+                        let body = match st.next_off {
+                            Some((s, _)) => {
+                                format!("Черга {} · наступне вимкнення {}", QUEUES[q], fmt::when(s, now.date))
+                            }
+                            None => format!("Черга {} · наступних вимкнень у графіку немає", QUEUES[q]),
+                        };
+                        out.push(Toast {
+                            title: titled(q, "Світло має повернутися"), body, icon: IconState::On
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            last.push((q, st.power));
         }
-        self.last = Some((q, st.power));
+        self.last = last;
         out
     }
 
-    /// Call after every schedule update; reports changes of the user's own queue.
+    /// Call after every schedule update; reports changes for the watched queues.
     pub fn plan_updated(&mut self, plan: &Plan, cfg: &Config, now: &Now) -> Vec<Toast> {
         let mut out = Vec::new();
-        let Some(q) = cfg.queue else {
+        if cfg.queues.is_empty() {
             self.baseline = None;
             return out;
-        };
+        }
         let (today, tomorrow) = (now.date, now.date.add_days(1));
-        let cur = vec![(today, plan.mask(today, q)), (tomorrow, plan.mask(tomorrow, q))];
-        if let Some((bq, base)) = &self.baseline
-            && *bq == q
+        let cur: Baseline = cfg
+            .queues
+            .iter()
+            .flat_map(|&q| [(q, today, plan.mask(today, q)), (q, tomorrow, plan.mask(tomorrow, q))])
+            .collect();
+        if let Some(base) = &self.baseline
             && cfg.notify_changes
         {
-            let before = |d: Date| base.iter().find(|(x, _)| *x == d).and_then(|(_, m)| *m);
-            if let (Some(old), Some(new)) = (before(today), plan.mask(today, q))
-                && old != new
-            {
+            let before =
+                |q: usize, d: Date| base.iter().find(|(bq, bd, _)| *bq == q && *bd == d).and_then(|(_, _, m)| *m);
+            let (mut today_changed, mut tomorrow_new, mut tomorrow_changed) = (vec![], vec![], vec![]);
+            for &q in &cfg.queues {
+                if let (Some(old), Some(new)) = (before(q, today), plan.mask(today, q))
+                    && old != new
+                {
+                    today_changed.push((q, new));
+                }
+                match (before(q, tomorrow), plan.mask(tomorrow, q)) {
+                    (None, Some(new)) => tomorrow_new.push((q, new)),
+                    (Some(old), Some(new)) if old != new => tomorrow_changed.push((q, new)),
+                    _ => {}
+                }
+            }
+            if !today_changed.is_empty() {
                 out.push(Toast {
                     title: "Графік на сьогодні змінився".into(),
-                    body: day_summary(q, new),
+                    body: summaries(&today_changed),
                     icon: IconState::On,
                 });
             }
-            match (before(tomorrow), plan.mask(tomorrow, q)) {
-                (None, Some(new)) => out.push(Toast {
+            if !tomorrow_new.is_empty() {
+                out.push(Toast {
                     title: format!("Графік на завтра, {}", fmt::day_month(tomorrow)),
-                    body: day_summary(q, new),
+                    body: summaries(&tomorrow_new),
                     icon: IconState::On,
-                }),
-                (Some(old), Some(new)) if old != new => out.push(Toast {
+                });
+            }
+            if !tomorrow_changed.is_empty() {
+                out.push(Toast {
                     title: "Графік на завтра змінився".into(),
-                    body: day_summary(q, new),
+                    body: summaries(&tomorrow_changed),
                     icon: IconState::On,
-                }),
-                _ => {}
+                });
             }
         }
-        self.baseline = Some((q, cur));
+        self.baseline = Some(cur);
         out
     }
 }
@@ -160,7 +190,7 @@ mod tests {
     use crate::schedule::DayPlan;
 
     fn cfg() -> Config {
-        Config { queue: Some(4), ..Config::default() }
+        Config { queues: vec![4], ..Config::default() }
     }
 
     fn plan(d: Date, m: u64, tomorrow: Option<u64>) -> Plan {
@@ -212,5 +242,22 @@ mod tests {
         assert_eq!(t[0].body, "Черга 3.1: 15:30–16:00");
         assert_eq!(t[1].title, "Графік на завтра, 15 грудня");
         assert_eq!(t[1].body, "Черга 3.1: відключень не заплановано");
+    }
+
+    #[test]
+    fn several_queues_are_told_apart() {
+        let d = Date::new(2026, 12, 14);
+        // Queue 3.1 (index 4) goes off at 18:30, 5.2 (index 9) at 19:00.
+        let mut off = vec![0u64; 12];
+        off[4] = 0b111 << 37;
+        off[9] = 0b11 << 38;
+        let p = Plan { days: vec![DayPlan { date: d, off }], ..Default::default() };
+        let c = Config { queues: vec![4, 9], ..Config::default() };
+        let mut n = Notifier::default();
+        assert!(n.tick(&p, &c, &Now::at(d, 17, 0)).is_empty());
+        let t = n.tick(&p, &c, &Now::at(d, 18, 31));
+        let titles: Vec<&str> = t.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(titles, ["Черга 3.1 · Вимкнення світла за графіком", "Черга 5.2 · Через 29 хв вимкнуть світло"]);
+        assert_eq!(t[1].body, "Черга 5.2 · 19:00–20:00 (1 год)");
     }
 }

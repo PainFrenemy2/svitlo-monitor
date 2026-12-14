@@ -14,6 +14,7 @@ use crate::app::{App, SyncState, WM_REAP, try_app};
 use crate::fmt;
 use crate::gfx::{Align, Font, Rect, glyph};
 use crate::kyiv::Now;
+use crate::label::{Tone, describe};
 use crate::providers::Region;
 use crate::schedule::{Plan, Power, QUEUES, intervals, off_minutes, status};
 use crate::sys;
@@ -48,7 +49,8 @@ pub enum View {
 
 pub struct Model<'a> {
     pub plan: &'a Plan,
-    pub queue: Option<usize>,
+    /// Watched queues.
+    pub queues: &'a [usize],
     pub region: &'static Region,
     pub now: Now,
     pub sync: &'a SyncState,
@@ -57,6 +59,8 @@ pub struct Model<'a> {
     pub warn_min: u32,
     /// Seconds, for animations.
     pub t: f32,
+    /// Fewer details, so that the panel fits a short screen.
+    pub compact: bool,
 }
 
 // ====================================================================== drawing
@@ -68,16 +72,21 @@ pub fn paint(ui: &mut Ui<Hit>, m: &Model) -> f32 {
         y = notice(ui, n, y);
     }
     let empty = m.plan.days.is_empty();
-    match (m.view, m.queue) {
+    match (m.view, m.queues) {
         _ if empty => y = no_data(ui, m, y),
-        (View::Mine, Some(q)) => {
-            y = hero(ui, m, q, y);
-            y = day_section(ui, m, q, 0, y);
-            y = day_section(ui, m, q, 1, y);
+        (View::Mine, [q]) => {
+            y = hero(ui, m, *q, y);
+            y = day_section(ui, m, *q, 0, y);
+            y = day_section(ui, m, *q, 1, y);
         }
-        (View::Mine, None) => {
+        (View::Mine, []) => {
             y = pick_queue(ui, y);
             y = all_queues(ui, m, y + 4.0, false);
+        }
+        (View::Mine, qs) => {
+            y = queue_cards(ui, m, qs, y);
+            y = queues_day(ui, m, qs, 0, y);
+            y = queues_day(ui, m, qs, 1, y);
         }
         (View::All, _) => y = all_queues(ui, m, y, true),
     }
@@ -90,9 +99,12 @@ fn header(ui: &mut Ui<Hit>, m: &Model) -> f32 {
         c.logo(PAD, 16.0, 30.0);
     }
     ui.text("Світло", Rect::new(56.0, 13.0, 180.0, 20.0), Font::display(15.0, 600), p.text, Align::Start);
-    let sub = match m.queue {
-        Some(q) => format!("{} · черга {}", m.region.short, QUEUES[q]),
-        None => format!("{} · черга не обрана", m.region.short),
+    let names = |qs: &[usize]| qs.iter().map(|&q| QUEUES[q]).collect::<Vec<_>>().join(", ");
+    let sub = match m.queues {
+        [] => format!("{} · черга не обрана", m.region.short),
+        [q] => format!("{} · черга {}", m.region.short, QUEUES[*q]),
+        qs if qs.len() <= 3 => format!("{} · черги {}", m.region.short, names(qs)),
+        qs => format!("{} · {} черг{}", m.region.short, qs.len(), if qs.len() < 5 { "и" } else { "" }),
     };
     ui.text(&sub, Rect::new(56.0, 33.0, 180.0, 16.0), SMALL, p.text2, Align::Start);
     let spin = m.sync.busy.then_some(m.t * 400.0);
@@ -397,6 +409,117 @@ fn day_section(ui: &mut Ui<Hit>, m: &Model, q: usize, di: usize, y0: f32) -> f32
     y
 }
 
+fn tone_color(t: Tone, p: &Palette) -> Color {
+    match t {
+        Tone::Calm => p.green,
+        Tone::Soon => p.orange,
+        Tone::Alert | Tone::Off => p.red,
+        Tone::Muted => p.text3,
+    }
+}
+
+/// Several queues: one row per queue with its state in words, most urgent colours first
+/// to catch the eye.
+fn queue_cards(ui: &mut Ui<Hit>, m: &Model, qs: &[usize], y0: f32) -> f32 {
+    let p = ui.p;
+    let compact = m.compact || qs.len() > 3;
+    let row_h = if compact { 46.0 } else { 58.0 };
+    let (pad, badge_h) = if compact { (6.0, 30.0) } else { (11.0, 36.0) };
+    let r = Rect::new(PAD, y0, W - 2.0 * PAD, row_h * qs.len() as f32);
+    ui.card(r);
+    for (i, &q) in qs.iter().enumerate() {
+        let line = describe(m.plan, q, &m.now, m.warn_min);
+        let y = r.y + i as f32 * row_h;
+        if i > 0 {
+            ui.line(r.x + 66.0, y, r.r() - 14.0, y, p.stroke.alpha(if p.dark { 0.9 } else { 1.0 }), 1.0);
+        }
+        let color = tone_color(line.tone, p);
+        let badge = Rect::new(r.x + 12.0, y + (row_h - badge_h) / 2.0, 42.0, badge_h);
+        ui.round(badge, 8.0, color.alpha(if p.dark { 0.17 } else { 0.13 }));
+        ui.text(QUEUES[q], badge, Font::display(15.0, 700), color, Align::Center);
+        let tx = r.x + 66.0;
+        ui.text(&line.title, Rect::new(tx, y + pad, r.r() - tx - 12.0, 18.0), BODY.semibold(), p.text, Align::Start);
+        let dc = match line.tone {
+            Tone::Soon => p.orange,
+            Tone::Alert => p.red,
+            _ => p.text2,
+        };
+        ui.text(&line.detail, Rect::new(tx, y + pad + 19.0, r.r() - tx - 12.0, 17.0), SMALL, dc, Align::Start);
+    }
+    r.b()
+}
+
+/// Several queues: one day of all of them on a shared time axis, then the exact hours.
+fn queues_day(ui: &mut Ui<Hit>, m: &Model, qs: &[usize], di: usize, y0: f32) -> f32 {
+    let p = ui.p;
+    let date = m.now.date.add_days(di as i64);
+    let y = y0 + 20.0;
+    let title = if di == 0 { "Сьогодні" } else { "Завтра" };
+    let (tw, _) = ui.measure(title, BODY.semibold());
+    ui.text(title, Rect::new(PAD, y, tw + 2.0, 20.0), BODY.semibold(), p.text, Align::Start);
+    ui.text(&fmt::day_long(date), Rect::new(PAD + tw + 8.0, y, 180.0, 20.0), SMALL, p.text3, Align::Start);
+    let Some(dp) = m.plan.day(date) else {
+        let r = Rect::new(PAD, y + 28.0, W - 2.0 * PAD, 52.0);
+        ui.round(r, 8.0, p.card);
+        ui.stroke(r, 8.0, p.stroke.alpha(0.6), 1.0);
+        ui.icon(glyph::CALENDAR, Rect::new(r.x + 12.0, r.y, 24.0, r.h), 16.0, p.text3);
+        ui.text(
+            "Графік ще не опубліковано",
+            Rect::new(r.x + 44.0, r.y + 8.0, r.w - 56.0, 18.0),
+            BODY,
+            p.text2,
+            Align::Start,
+        );
+        ui.text(
+            "Зазвичай з’являється напередодні ввечері",
+            Rect::new(r.x + 44.0, r.y + 27.0, r.w - 56.0, 16.0),
+            CAPTION,
+            p.text3,
+            Align::Start,
+        );
+        return r.b();
+    };
+    let gx = PAD + 34.0;
+    let gw = W - PAD - gx;
+    let (row_h, pitch) = (18.0, 24.0);
+    let top = y + 34.0;
+    for (i, &q) in qs.iter().enumerate() {
+        let ry = top + i as f32 * pitch;
+        ui.text(QUEUES[q], Rect::new(PAD, ry, 32.0, row_h), SMALL.semibold(), p.text, Align::Start);
+        let track = Rect::new(gx, ry, gw, row_h);
+        ui.round(track, 4.0, p.track);
+        for hh in [6u32, 12, 18] {
+            let x = gx + gw * (hh * 60) as f32 / 1440.0;
+            ui.line(x, ry, x, ry + row_h, p.bg.alpha(0.5), 1.0);
+        }
+        for (a, b) in intervals(dp.off.get(q).copied().unwrap_or(0)) {
+            let x0 = gx + gw * a as f32 / 1440.0;
+            let x1 = gx + gw * b as f32 / 1440.0;
+            ui.round(Rect::new(x0, ry, x1 - x0, row_h).inset(1.0, 2.0), 3.0, p.off);
+        }
+    }
+    let bottom = top + qs.len() as f32 * pitch - (pitch - row_h);
+    if di == 0 {
+        let x = gx + gw * m.now.minute() as f32 / 1440.0;
+        ui.fill(Rect::new(gx, top, x - gx, bottom - top), p.bg.alpha(0.35));
+        ui.line(x, top - 4.0, x, bottom + 2.0, p.text, 2.0);
+        ui.circle(x, top - 4.0, 3.0, p.text);
+    }
+    axis(ui, Rect::new(gx, 0.0, gw, 0.0), bottom + 5.0);
+    if m.compact || qs.len() > 3 {
+        // The timeline alone, so the panel still fits on the screen.
+        return bottom + 20.0;
+    }
+    let mut yy = bottom + 26.0;
+    for &q in qs {
+        let iv = intervals(dp.off.get(q).copied().unwrap_or(0));
+        let hours = if iv.is_empty() { "без вимкнень".to_string() } else { fmt::intervals(&iv) };
+        ui.text(QUEUES[q], Rect::new(PAD, yy, 32.0, 18.0), SMALL.semibold(), p.text2, Align::Start);
+        yy += ui.para(&hours, gx, yy + 1.0, gw, SMALL, p.text2).max(18.0) + 2.0;
+    }
+    yy - 2.0
+}
+
 fn pick_queue(ui: &mut Ui<Hit>, y0: f32) -> f32 {
     let p = ui.p;
     let r = Rect::new(PAD, y0, W - 2.0 * PAD, 150.0);
@@ -477,7 +600,7 @@ fn all_queues(ui: &mut Ui<Hit>, m: &Model, y0: f32, switcher: bool) -> f32 {
     let mut hover_row = None;
     for (qi, &mask) in dp.off.iter().enumerate() {
         let ry = top + qi as f32 * pitch;
-        let mine = m.queue == Some(qi);
+        let mine = m.queues.contains(&qi);
         let row = Rect::new(PAD - 6.0, ry - 2.5, W - 2.0 * PAD + 12.0, row_h + 5.0);
         ui.zone(row, Hit::Row(qi));
         if ui.is_hover(Hit::Row(qi)) {
@@ -510,7 +633,7 @@ fn all_queues(ui: &mut Ui<Hit>, m: &Model, y0: f32, switcher: bool) -> f32 {
         ui.circle(x, top - 4.0, 3.0, p.text);
     }
     let mut y = bottom + 12.0;
-    let info = match hover_row.or(m.queue.and_then(|q| dp.off.get(q).map(|&mk| (q, mk)))) {
+    let info = match hover_row.or(m.queues.first().and_then(|&q| dp.off.get(q).map(|&mk| (q, mk)))) {
         Some((q, mask)) => {
             let iv = intervals(mask);
             if iv.is_empty() {
@@ -545,8 +668,12 @@ fn footer(ui: &mut Ui<Hit>, m: &Model, y0: f32) -> f32 {
     };
     ui.circle(PAD + 3.5, y + h / 2.0, 3.5, dot);
     ui.text(&text, Rect::new(PAD + 14.0, y, W - 2.0 * PAD - 130.0, h), SMALL, p.text3, Align::Start);
-    let label = if m.view == View::All && m.queue.is_some() { "Моя черга" } else { "Усі черги" };
-    if m.queue.is_some() || m.view == View::All {
+    let label = match (m.view, m.queues.len()) {
+        (View::All, 1) => "Моя черга",
+        (View::All, n) if n > 1 => "Мої черги",
+        _ => "Усі черги",
+    };
+    if !m.queues.is_empty() || m.view == View::All {
         ui.link(W - PAD, y + 11.0, 24.0, label, Some(glyph::CHEVRON_RIGHT), Hit::ToggleView, true);
     }
     y + h
@@ -564,6 +691,7 @@ pub struct Flyout {
     /// Grows upwards (taskbar at the bottom) or downwards.
     pub grow_up: bool,
     pub work: RECT,
+    pub compact: bool,
 }
 
 /// Where the panel goes: a corner of the work area next to the taskbar.
@@ -584,7 +712,7 @@ impl App {
         let f = self.flyout.as_deref();
         Model {
             plan: &self.plan,
-            queue: self.cfg.queue,
+            queues: &self.cfg.queues,
             region: crate::providers::region(&self.cfg.region),
             now,
             sync: &self.sync,
@@ -592,14 +720,22 @@ impl App {
             day: f.map_or(0, |f| f.day),
             warn_min: self.cfg.warn_min,
             t: self.anim_time(),
+            compact: f.is_some_and(|f| f.compact),
         }
     }
 
-    /// Height in DIPs the panel needs right now.
-    fn flyout_height(&self) -> f32 {
-        let m = self.flyout_model(crate::kyiv::now());
-        let mut ui = Ui::new(None, &self.gfx, self.pal);
-        paint(&mut ui, &m).ceil()
+    /// Height in DIPs the panel needs right now, and whether it has to be compact to fit
+    /// into `max` DIPs.
+    fn flyout_fit(&self, max: f32) -> (f32, bool) {
+        let mut m = self.flyout_model(crate::kyiv::now());
+        let height = |m: &Model| paint(&mut Ui::new(None, &self.gfx, self.pal), m).ceil();
+        m.compact = false;
+        let full = height(&m);
+        if full <= max {
+            return (full, false);
+        }
+        m.compact = true;
+        (height(&m), true)
     }
 
     pub fn flyout_visible(&self) -> bool {
@@ -632,7 +768,8 @@ impl App {
         let Some(mon) = mons.iter().find(|m| m.handle == handle).or(mons.first()).cloned() else { return };
         let dpi = mon.dpi();
         let k = dpi as f32 / 96.0;
-        let h_dip = self.flyout_height();
+        let max_h = mon.work.bottom - mon.work.top - 2 * (12 * dpi / 96) as i32;
+        let (h_dip, compact) = self.flyout_fit(max_h as f32 / k);
         let (w, h) = ((W * k).round() as i32, (h_dip * k).round() as i32);
         let (x, y, grow_up) = place(mon.work, mon.rect, w, h, dpi);
         let h = h.min(mon.work.bottom - mon.work.top - 2 * (12 * dpi / 96) as i32);
@@ -660,6 +797,7 @@ impl App {
                 preview,
                 grow_up,
                 work: mon.work,
+                compact,
             }));
             if preview {
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -715,17 +853,19 @@ impl App {
     }
 
     fn resize_flyout(&mut self) {
-        let h_dip = self.flyout_height();
+        let Some(f) = self.flyout.as_ref() else { return };
+        let k = f.s.scale();
+        let max_h = f.work.bottom - f.work.top - 2 * (12.0 * k) as i32;
+        let (h_dip, compact) = self.flyout_fit(max_h as f32 / k);
         let Some(f) = self.flyout.as_mut() else { return };
+        f.compact = compact;
         if (h_dip - f.height).abs() < 0.5 {
             return;
         }
         f.height = h_dip;
-        let k = f.s.scale();
         let mut rc = RECT::default();
         unsafe {
             let _ = GetWindowRect(f.s.hwnd, &mut rc);
-            let max_h = f.work.bottom - f.work.top - 2 * (12.0 * k) as i32;
             let h = ((h_dip * k).round() as i32).min(max_h);
             let y = if f.grow_up { rc.bottom - h } else { rc.top };
             let _ = SetWindowPos(f.s.hwnd, None, rc.left, y, rc.right - rc.left, h, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -761,7 +901,7 @@ impl App {
         let Some(mut f) = self.flyout.take() else { return };
         let m = Model {
             plan: &self.plan,
-            queue: self.cfg.queue,
+            queues: &self.cfg.queues,
             region: crate::providers::region(&self.cfg.region),
             now,
             sync: &self.sync,
@@ -769,6 +909,7 @@ impl App {
             day: f.day,
             warn_min: self.cfg.warn_min,
             t: self.anim_time(),
+            compact: f.compact,
         };
         f.s.paint(&self.gfx, self.pal, |ui| {
             paint(ui, &m);

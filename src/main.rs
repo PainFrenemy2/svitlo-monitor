@@ -9,6 +9,7 @@ mod gfx;
 mod grid;
 mod json;
 mod kyiv;
+mod label;
 mod net;
 mod notify;
 mod providers;

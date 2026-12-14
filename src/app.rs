@@ -15,11 +15,11 @@ use windows::Win32::UI::Shell::NIN_BALLOONUSERCLICK;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
-use crate::config::{self, Config};
+use crate::config::{self, AddrOutcome, Config};
 use crate::flyout::{self, Flyout};
-use crate::fmt;
 use crate::gfx::Gfx;
 use crate::kyiv::{self, Now};
+use crate::label::{self, Label};
 use crate::notify::{Notifier, Toast};
 use crate::providers::{self, AddrRow, LookupError, Verdict};
 use crate::schedule::{Plan, Power, QUEUES, status};
@@ -32,6 +32,8 @@ use crate::worker::{self, Cmd, Event, WM_WORKER};
 pub const HOST_CLASS: PCWSTR = w!("SvitloMonitorHost");
 pub const WM_SHOW_PANEL: u32 = WM_APP + 3;
 pub const WM_REAP: u32 = WM_APP + 4;
+/// The taskbar was rearranged; posted by the label's event hook.
+pub const WM_LABEL_LAYOUT: u32 = WM_APP + 5;
 
 const TIMER_TICK: usize = 1;
 const TIMER_PROMOTE: usize = 2;
@@ -61,6 +63,7 @@ pub struct App {
     pub pal: &'static Palette,
     pub flyout: Option<Box<Flyout>>,
     pub settings: Option<Box<Settings>>,
+    pub label: Option<Label>,
     pub flyout_hidden_at: u64,
     pub lookup_seq: u32,
     notifier: Notifier,
@@ -121,6 +124,7 @@ pub fn run(autostart: bool) {
         register_class(instance, HOST_CLASS, Some(host_proc), true);
         register_class(instance, flyout::CLASS, Some(flyout::proc), true);
         register_class(instance, settings::CLASS, Some(settings::proc), true);
+        register_class(instance, label::CLASS, Some(label::proc), false);
         sys::allow_dark_menus();
 
         let Ok(host) = CreateWindowExW(
@@ -160,6 +164,7 @@ pub fn run(autostart: bool) {
             pal: theme::app_palette(),
             flyout: None,
             settings: None,
+            label: None,
             flyout_hidden_at: 0,
             lookup_seq: 0,
             notifier: Notifier::default(),
@@ -207,8 +212,8 @@ impl App {
         (unsafe { GetTickCount64() }.saturating_sub(self.started)) as f32 / 1000.0
     }
 
-    fn icon_state(&self, now: &Now) -> IconState {
-        let Some(q) = self.cfg.queue else { return IconState::Idle };
+    /// Tray icon of one queue.
+    fn queue_icon(&self, q: usize, now: &Now) -> IconState {
         let st = status(&self.plan, q, now);
         match st.power {
             Power::Unknown => IconState::Idle,
@@ -218,8 +223,9 @@ impl App {
                     let secs = start * 60 - now.abs_sec();
                     let min = ((secs + 59) / 60).max(1) as u32;
                     if secs <= self.cfg.warn_min as i64 * 60 {
-                        // The last five minutes blink between orange and red.
-                        let alert = min <= 5 && (unsafe { GetTickCount64() } / 700) % 2 == 1;
+                        // The last five minutes blink between orange and red, in step with
+                        // the taskbar text.
+                        let alert = secs <= label::ALERT_SECS && now.unix % 2 == 1;
                         IconState::Soon { min, alert }
                     } else {
                         IconState::On
@@ -230,29 +236,43 @@ impl App {
         }
     }
 
+    /// The most urgent state among the watched queues: an outage about to start comes first
+    /// (something to act on), then an outage in progress.
+    fn icon_state(&self, now: &Now) -> IconState {
+        let states: Vec<IconState> = self.cfg.queues.iter().map(|&q| self.queue_icon(q, now)).collect();
+        let soonest = states
+            .iter()
+            .filter_map(|s| match *s {
+                IconState::Soon { min, alert } => Some((min, alert)),
+                _ => None,
+            })
+            .min_by_key(|&(min, _)| min);
+        if let Some((min, alert)) = soonest {
+            IconState::Soon { min, alert }
+        } else if states.contains(&IconState::Off) {
+            IconState::Off
+        } else if states.contains(&IconState::On) {
+            IconState::On
+        } else {
+            IconState::Idle
+        }
+    }
+
     fn tooltip(&self, now: &Now) -> String {
-        let mut tip = match self.cfg.queue {
-            None => "Світло — оберіть свою чергу".to_string(),
-            Some(_) if self.plan.days.is_empty() => "Світло — завантаження графіка…".to_string(),
-            Some(q) => {
-                let st = status(&self.plan, q, now);
-                let at = |m: i64| fmt::when(m, now.date);
-                let left = |m: i64| fmt::countdown_min((m * 60 - now.abs_sec() + 59) / 60);
-                match st.power {
-                    Power::On => match st.next_off {
-                        Some((s, _)) => {
-                            format!("Світло є · черга {}\nВимкнення о {} (через {})", QUEUES[q], at(s), left(s))
-                        }
-                        None => format!("Світло є · черга {}\nВимкнень за графіком немає", QUEUES[q]),
-                    },
-                    Power::Off => match (st.until, st.until_known) {
-                        (Some(u), true) => {
-                            format!("Світла немає · черга {}\nПовернеться о {} (через {})", QUEUES[q], at(u), left(u))
-                        }
-                        _ => format!("Світла немає · черга {}", QUEUES[q]),
-                    },
-                    Power::Unknown => format!("Черга {} · графік на сьогодні невідомий", QUEUES[q]),
+        let warn = self.cfg.warn_min;
+        let mut tip = match self.cfg.queues.as_slice() {
+            [] => "Світло — оберіть свою чергу".to_string(),
+            _ if self.plan.days.is_empty() => "Світло — завантаження графіка…".to_string(),
+            [q] => {
+                let l = label::describe(&self.plan, *q, now, warn);
+                format!("Світло · черга {}\n{} · {}", QUEUES[*q], l.title, l.detail)
+            }
+            qs => {
+                let mut s = "Світло".to_string();
+                for &q in qs {
+                    s.push_str(&format!("\n{} — {}", QUEUES[q], label::describe(&self.plan, q, now, warn).short));
                 }
+                s
             }
         };
         if self.sync.error.is_some() {
@@ -271,6 +291,7 @@ impl App {
         let tip = self.tooltip(now);
         let dpi = sys::dpi_of(sys::primary_monitor());
         self.tray.show(&self.gfx, state, &tip, dpi);
+        self.update_label(now);
     }
 
     /// Minute tick (faster while the icon blinks): tray, notifications, daily chores.
@@ -282,16 +303,17 @@ impl App {
         }
         self.update_tray_at(&now);
         self.recheck_address(&now);
-        let blinking = matches!(self.icon_state(&now), IconState::Soon { min, .. } if min <= 5);
-        let ms = if blinking {
-            700
-        } else {
-            let unix_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-            (60_000 - unix_ms % 60_000) as u32 + 25
-        };
+        // The last ten minutes count down in seconds (and the last five blink): tick every
+        // second then, otherwise once a minute on the minute.
+        let close = self.cfg.queues.iter().any(|&q| {
+            let st = status(&self.plan, q, &now);
+            st.power == Power::On && st.next_off.is_some_and(|(start, _)| start * 60 - now.abs_sec() <= 600)
+        });
+        let unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let ms = if close { (1000 - unix_ms % 1000) as u32 + 5 } else { (60_000 - unix_ms % 60_000) as u32 + 25 };
         unsafe {
             SetTimer(Some(self.host), TIMER_TICK, ms, None);
         }
@@ -329,14 +351,34 @@ impl App {
         self.refresh_flyout();
     }
 
-    pub fn set_queue(&mut self, q: Option<usize>, from_address: bool) {
-        self.cfg.queue = q;
-        self.cfg.queue_from_address = from_address && q.is_some();
+    /// Replaces the watched queues.
+    pub fn set_queues(&mut self, mut qs: Vec<usize>) {
+        qs.sort_unstable();
+        qs.dedup();
+        self.cfg.queues = qs;
+        if self.cfg.addr_queue.is_some_and(|q| !self.cfg.queues.contains(&q)) {
+            self.cfg.addr_queue = None;
+        }
         self.cfg.save();
+        self.queues_changed();
+    }
+
+    /// A queue was found for the saved address (search or the daily re-check).
+    pub fn apply_address_queue(&mut self, q: usize) -> AddrOutcome {
+        let outcome = self.cfg.apply_address_queue(q);
+        self.cfg.address_checked = kyiv::now().date.iso();
+        self.cfg.save();
+        if outcome != AddrOutcome::Already {
+            self.queues_changed();
+        }
+        outcome
+    }
+
+    fn queues_changed(&mut self) {
         let now = kyiv::now();
         self.notifier.reset();
         self.notifier.plan_updated(&self.plan, &self.cfg, &now);
-        self.update_tray_at(&now);
+        self.tick();
         self.refresh_flyout();
         self.refresh_settings();
     }
@@ -385,7 +427,7 @@ impl App {
     /// streets between queues.
     fn recheck_address(&mut self, now: &Now) {
         let c = &self.cfg;
-        if !c.queue_from_address
+        if c.addr_queue.is_none()
             || c.city.is_empty()
             || c.street.is_empty()
             || self.background_lookup
@@ -405,15 +447,15 @@ impl App {
         self.background_lookup = false;
         let Ok(rows) = result else { return };
         if let Verdict::Queue(q) = providers::verdict(&rows, &self.cfg.house)
-            && self.cfg.queue != Some(q)
+            && let Some(old) = self.cfg.addr_queue
+            && old != q
+            && let AddrOutcome::Replaced(_) = self.apply_address_queue(q)
         {
-            let old = self.cfg.queue.map_or("—", |o| QUEUES[o]);
-            self.set_queue(Some(q), true);
             self.queue_toast(Toast {
                 title: format!("Ваша черга тепер {}", QUEUES[q]),
                 body: format!(
                     "За даними обленерго для адреси {}, {} (раніше — {})",
-                    self.cfg.city, self.cfg.street, old
+                    self.cfg.city, self.cfg.street, QUEUES[old]
                 ),
                 icon: IconState::On,
             });
@@ -447,7 +489,7 @@ impl App {
         self.update_tray();
     }
 
-    fn context_menu(&mut self, pt: POINT) {
+    pub fn context_menu(&mut self, pt: POINT) {
         unsafe {
             let Ok(menu) = CreatePopupMenu() else { return };
             let items: [(usize, PCWSTR); 7] = [
@@ -482,6 +524,7 @@ impl App {
     fn quit(&mut self) {
         self.cfg.save();
         let _ = self.worker.send(Cmd::Quit);
+        self.drop_label();
         self.tray.remove();
         unsafe {
             if let Some(s) = self.settings.as_ref() {
@@ -530,6 +573,7 @@ impl App {
             },
             WM_SHOW_PANEL => self.show_flyout(None, false),
             WM_REAP => self.reap(),
+            WM_LABEL_LAYOUT => self.label_layout(),
             WM_POWERBROADCAST => {
                 // Resumed from sleep: the schedule may have changed meanwhile.
                 if wp.0 as u32 == PBT_APMRESUMEAUTOMATIC || wp.0 == 7 {
@@ -542,12 +586,19 @@ impl App {
                 let what = PCWSTR(lp.0 as *const u16);
                 if !what.is_null() && unsafe { what.to_string() }.is_ok_and(|s| s == "ImmersiveColorSet") {
                     self.theme_changed();
+                } else {
+                    // Taskbar size or alignment may have changed.
+                    self.label_layout();
                 }
             }
             WM_DISPLAYCHANGE | WM_DPICHANGED => self.update_tray(),
             WM_ENDSESSION => self.cfg.save(),
+            // `taskkill` without /F, installers: leave cleanly, without a ghost tray icon.
+            WM_CLOSE => self.quit(),
             m if m == self.taskbar_created && m != 0 => {
+                // Explorer restarted: the icon and the taskbar text are gone with it.
                 self.tray.reset();
+                self.drop_label();
                 self.update_tray();
             }
             _ => return None,
