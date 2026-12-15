@@ -4,7 +4,7 @@
 
 # Світло
 
-**Графік відключень світла — прямо на панелі завдань Windows.**<br>
+**Графік відключень світла - прямо на панелі завдань Windows.**<br>
 Знає, коли вимкнуть саме у вас, попереджає заздалегідь і майже не їсть ресурсів.
 
 [![Завантажити](https://img.shields.io/github/v/release/PainFrenemy2/svitlo-monitor?label=%D0%B7%D0%B0%D0%B2%D0%B0%D0%BD%D1%82%D0%B0%D0%B6%D0%B8%D1%82%D0%B8&color=FFC83D&style=flat-square)](https://github.com/PainFrenemy2/svitlo-monitor/releases/latest)
