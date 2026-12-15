@@ -416,7 +416,7 @@ impl App {
             }
         };
         let sink = Sink { to, id };
-        let data = crate::config::local_dir().join("web");
+        let data = crate::config::dirs().cache.join("web");
         match open(hwnd, &data, volyn::LOOKUP, &self.cfg.city, &self.cfg.street, sink) {
             Some(s) => {
                 unsafe {

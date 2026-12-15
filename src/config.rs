@@ -2,6 +2,7 @@
 //! (`%LOCALAPPDATA%\SvitloMonitor\plan.txt`, shown instantly at start-up before the first sync).
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use crate::kyiv::Date;
 use crate::schedule::{DayPlan, Plan, QUEUES, queue_index};
@@ -106,22 +107,73 @@ fn base_dir(var: &str) -> PathBuf {
     std::env::var_os(var).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(".")).join("SvitloMonitor")
 }
 
-fn settings_path() -> PathBuf {
-    roaming_dir().join("settings.ini")
+/// Where the app keeps its files. The installed copy keeps every one of them in its own
+/// folder, so the folder is all there is to it; a copy started from anywhere else (a
+/// download not installed, a build), or one installed where it cannot write (an installer
+/// run as administrator into Program Files), uses the per-user folders earlier versions used.
+pub struct Dirs {
+    /// settings.ini
+    pub settings: PathBuf,
+    /// plan.txt, downloaded updates (`update`), the search window's browser profile (`web`).
+    pub cache: PathBuf,
 }
 
-/// `%APPDATA%\SvitloMonitor`: the settings.
+pub fn dirs() -> &'static Dirs {
+    static DIRS: OnceLock<Dirs> = OnceLock::new();
+    DIRS.get_or_init(|| match crate::setup::home().filter(|h| crate::setup::writable(h)) {
+        Some(home) => Dirs { settings: home.clone(), cache: home },
+        None => Dirs { settings: roaming_dir(), cache: local_dir() },
+    })
+}
+
+fn settings_path() -> PathBuf {
+    dirs().settings.join("settings.ini")
+}
+
+/// `%APPDATA%\SvitloMonitor`: the settings of a copy that is not installed.
 pub fn roaming_dir() -> PathBuf {
     base_dir("APPDATA")
 }
 
-/// `%LOCALAPPDATA%\SvitloMonitor`: the schedule cache and downloaded updates.
+/// `%LOCALAPPDATA%\SvitloMonitor`: the cache of a copy that is not installed.
 pub fn local_dir() -> PathBuf {
     base_dir("LOCALAPPDATA")
 }
 
 fn plan_path() -> PathBuf {
-    local_dir().join("plan.txt")
+    dirs().cache.join("plan.txt")
+}
+
+/// Moves `name` from `from` into `to` unless `to` has it already (it is newer then).
+pub fn adopt_file(name: &str, from: &Path, to: &Path) {
+    let (old, new) = (from.join(name), to.join(name));
+    if old == new || !old.exists() || new.exists() {
+        return;
+    }
+    // A rename fails across drives: then a copy.
+    if std::fs::rename(&old, &new).is_err() && std::fs::copy(&old, &new).is_ok() {
+        let _ = std::fs::remove_file(&old);
+    }
+}
+
+/// The installed copy takes the settings and the cached schedule of earlier versions into
+/// its folder, and the per-user folders they used go. Runs once the copy holds the
+/// single-instance lock.
+pub fn adopt_old_files() {
+    let d = dirs();
+    if d.settings == roaming_dir() {
+        return;
+    }
+    adopt_file("settings.ini", &roaming_dir(), &d.settings);
+    adopt_file("plan.txt", &local_dir(), &d.cache);
+    // The cache folder holds nothing that cannot be fetched again; the settings folder goes
+    // only once the settings are safe in the new one.
+    if local_dir().exists() {
+        crate::sys::remove_tree(&local_dir());
+    }
+    if roaming_dir().exists() && d.settings.join("settings.ini").exists() {
+        crate::sys::remove_tree(&roaming_dir());
+    }
 }
 
 /// Writes through a temporary file so a crash or power cut never leaves a torn file.

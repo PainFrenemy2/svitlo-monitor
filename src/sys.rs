@@ -1,6 +1,7 @@
 //! Windows integration: autostart, monitors, tray promotion, dark menus, memory trimming.
 
 use std::ffi::c_void;
+use std::os::windows::ffi::OsStrExt;
 
 use windows::Win32::Devices::Display::*;
 use windows::Win32::Foundation::{LPARAM, POINT, RECT};
@@ -15,7 +16,9 @@ use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{
+    FO_DELETE, FOF_NO_UI, FOF_NOCONFIRMATION, SHFILEOPSTRUCTW, SHFileOperationW, ShellExecuteW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{MONITORINFOF_PRIMARY, SW_SHOWNORMAL};
 use windows::core::{BOOL, HSTRING, PCSTR, PCWSTR, PWSTR, w};
 
@@ -33,6 +36,22 @@ pub fn open_url(url: &str) {
 
 /// Returns the pages this process touched to the OS. Called after windows close, so the
 /// idle app keeps only a sliver of memory resident.
+/// Deletes a folder with everything in it, for good (not to the Recycle Bin), quietly.
+/// Files in use stay; what can go goes.
+pub fn remove_tree(dir: &std::path::Path) {
+    // The shell wants a list of paths, each ended by a NUL, and the list by another NUL.
+    let from: Vec<u16> = dir.as_os_str().encode_wide().chain([0, 0]).collect();
+    let mut op = SHFILEOPSTRUCTW {
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(from.as_ptr()),
+        fFlags: (FOF_NO_UI.0 | FOF_NOCONFIRMATION.0) as u16,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = SHFileOperationW(&mut op);
+    }
+}
+
 pub fn trim_memory() {
     unsafe {
         let _ = EmptyWorkingSet(GetCurrentProcess());

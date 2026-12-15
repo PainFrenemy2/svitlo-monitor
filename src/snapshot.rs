@@ -388,16 +388,32 @@ pub fn run(dir: &Path) -> Result<(), String> {
     settings_shot(&g, dir, "settings-village-one", true, &[6], None, Search::VillageOne)?;
     use crate::setup::{self, Mode, Stage};
     let failed = Stage::Failed("файл зайнятий іншою програмою".into());
-    let setups: [(&str, bool, Mode, Option<&str>, &Stage); 6] = [
-        ("setup-install", true, Mode::Install, None, &Stage::Ask),
-        ("setup-install-light", false, Mode::Install, None, &Stage::Ask),
-        ("setup-upgrade", true, Mode::Install, Some("1.2.0"), &Stage::Ask),
-        ("setup-installed", true, Mode::Install, Some(env!("CARGO_PKG_VERSION")), &Stage::Ask),
-        ("setup-failed", true, Mode::Install, None, &failed),
-        ("setup-uninstall", true, Mode::Uninstall, None, &Stage::Ask),
+    let home = r"C:\Users\Оксана\AppData\Local\Programs\Svitlo";
+    let no_access = Some("Сюди можна писати лише з правами адміністратора. Оберіть іншу папку");
+    let now = Some(env!("CARGO_PKG_VERSION"));
+    type SetupShot<'a> = (&'a str, bool, Mode, Option<&'a str>, &'a str, Option<&'a str>, bool, &'a Stage);
+    let setups: [SetupShot; 9] = [
+        ("setup-install", true, Mode::Install, None, home, None, false, &Stage::Ask),
+        ("setup-install-light", false, Mode::Install, None, home, None, false, &Stage::Ask),
+        ("setup-install-custom", true, Mode::Install, None, r"D:\Програми\Svitlo", None, false, &Stage::Ask),
+        (
+            "setup-install-noaccess",
+            true,
+            Mode::Install,
+            None,
+            r"C:\Program Files\Svitlo",
+            no_access,
+            false,
+            &Stage::Ask,
+        ),
+        ("setup-upgrade", true, Mode::Install, Some("1.2.0"), home, None, false, &Stage::Ask),
+        ("setup-installed", true, Mode::Install, now, r"D:\Програми\Svitlo", None, false, &Stage::Ask),
+        ("setup-reinstall", true, Mode::Install, now, r"D:\Програми\Svitlo", None, true, &Stage::Ask),
+        ("setup-failed", true, Mode::Install, None, home, None, false, &failed),
+        ("setup-uninstall", true, Mode::Uninstall, None, r"D:\Програми\Svitlo", None, false, &Stage::Ask),
     ];
-    for (name, dark, mode, installed, stage) in setups {
-        let v = setup::View { mode, installed, autostart: true, desktop: false, wipe: false, stage };
+    for (name, dark, mode, installed, dir_shown, problem, form, stage) in setups {
+        let v = setup::View { mode, installed, dir: dir_shown, problem, form, autostart: true, desktop: false, stage };
         let p = if dark { &DARK } else { &LIGHT };
         render_to_png(&g, p, &dir.join(format!("{name}.png")), setup::W, v.height(), |ui| setup::paint(ui, &v))?;
     }

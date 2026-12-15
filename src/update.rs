@@ -77,7 +77,7 @@ fn expected_sha(asset: &Json, notes: &str) -> Option<String> {
 }
 
 fn update_dir() -> PathBuf {
-    crate::config::local_dir().join("update")
+    crate::config::dirs().cache.join("update")
 }
 
 /// Whether a new exe can be put next to this one.

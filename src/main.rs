@@ -82,6 +82,7 @@ fn main() {
     }
 
     update::cleanup();
+    config::adopt_old_files();
     let flag = |f: &str| args.iter().any(|a| a == f);
     app::run(flag("--autostart") || updated.is_some(), updated.is_some(), flag("--installed"));
 }
