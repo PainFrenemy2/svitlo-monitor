@@ -1182,6 +1182,31 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 
 /// Edit controls: Enter searches, Tab cycles fields, Esc closes, and a hint is drawn
 /// while a field is empty.
+/// Draws the grey hint inside an empty edit field.
+fn draw_placeholder(hwnd: HWND, placeholder: &str, color: COLORREF) {
+    // DrawTextW reads the string even when told it is empty, and an empty Vec points nowhere: an empty
+    // placeholder crashed 1.3.0 inside USER32 whenever the house field was empty.
+    if placeholder.is_empty() {
+        return;
+    }
+    unsafe {
+        let hdc = GetDC(Some(hwnd));
+        let font = HFONT(SendMessageW(hwnd, WM_GETFONT, None, None).0 as *mut _);
+        let old = SelectObject(hdc, HGDIOBJ(font.0));
+        SetTextColor(hdc, color);
+        SetBkMode(hdc, TRANSPARENT);
+        let mut rc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rc);
+        rc.left += 2;
+        let mut text: Vec<u16> = placeholder.encode_utf16().collect();
+        let _ = HideCaret(Some(hwnd));
+        DrawTextW(hdc, &mut text, &mut rc, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+        let _ = ShowCaret(Some(hwnd));
+        SelectObject(hdc, old);
+        ReleaseDC(Some(hwnd), hdc);
+    }
+}
+
 unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, id: usize, _: usize) -> LRESULT {
     unsafe {
         let parent = GetParent(hwnd).unwrap_or_default();
@@ -1205,20 +1230,7 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 if GetWindowTextLengthW(hwnd) == 0
                     && let Some(app) = try_app()
                 {
-                    let hdc = GetDC(Some(hwnd));
-                    let font = HFONT(SendMessageW(hwnd, WM_GETFONT, None, None).0 as *mut _);
-                    let old = SelectObject(hdc, HGDIOBJ(font.0));
-                    SetTextColor(hdc, COLORREF(app.pal.text3.colorref()));
-                    SetBkMode(hdc, TRANSPARENT);
-                    let mut rc = RECT::default();
-                    let _ = GetClientRect(hwnd, &mut rc);
-                    rc.left += 2;
-                    let mut text: Vec<u16> = PLACEHOLDERS[id.min(2)].encode_utf16().collect();
-                    let _ = HideCaret(Some(hwnd));
-                    DrawTextW(hdc, &mut text, &mut rc, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
-                    let _ = ShowCaret(Some(hwnd));
-                    SelectObject(hdc, old);
-                    ReleaseDC(Some(hwnd), hdc);
+                    draw_placeholder(hwnd, PLACEHOLDERS[id.min(2)], COLORREF(app.pal.text3.colorref()));
                 }
                 return r;
             }
@@ -1228,5 +1240,37 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             _ => {}
         }
         DefSubclassProc(hwnd, msg, wp, lp)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 1.3.0 crashed inside USER32 whenever the house field was empty, because its hint was empty. Every hint,
+    /// and an empty one, goes through the real DrawTextW here, on an edit control that is never shown.
+    #[test]
+    fn hints_draw_in_empty_fields() {
+        unsafe {
+            let edit = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("EDIT"),
+                PCWSTR::null(),
+                WS_POPUP,
+                0,
+                0,
+                200,
+                30,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            for hint in PLACEHOLDERS.into_iter().chain([""]) {
+                draw_placeholder(edit, hint, COLORREF(0));
+            }
+            let _ = DestroyWindow(edit);
+        }
     }
 }
