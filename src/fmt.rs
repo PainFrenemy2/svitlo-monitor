@@ -100,6 +100,16 @@ pub fn intervals(iv: &[(u32, u32)]) -> String {
     iv.iter().map(|&(a, b)| format!("{}–{}", hm(a), hm(b))).collect::<Vec<_>>().join(", ")
 }
 
+/// `n` with the word in the form the number needs: 1 збіг, 2 збіги, 5 збігів, 21 збіг.
+pub fn count(n: usize, one: &str, few: &str, many: &str) -> String {
+    let word = match (n % 10, n % 100) {
+        (1, r) if r != 11 => one,
+        (2..=4, r) if !(12..=14).contains(&r) => few,
+        _ => many,
+    };
+    format!("{n} {word}")
+}
+
 /// "щойно", "25 с тому", "3 хв тому", "2 год тому"
 pub fn ago(secs: i64) -> String {
     match secs.max(0) {
@@ -131,5 +141,10 @@ mod tests {
         assert_eq!(when(today.days() * 1440 + 1110, today), "18:30");
         assert_eq!(when(today.add_days(1).days() * 1440, today), "24:00");
         assert_eq!(when(today.add_days(1).days() * 1440 + 90, today), "завтра о 01:30");
+        let matches = |n| count(n, "збіг", "збіги", "збігів");
+        assert_eq!(
+            [matches(1), matches(3), matches(5), matches(11), matches(21), matches(112)],
+            ["1 збіг", "3 збіги", "5 збігів", "11 збігів", "21 збіг", "112 збігів"]
+        );
     }
 }

@@ -15,12 +15,14 @@ mod notify;
 mod providers;
 mod schedule;
 mod settings;
+mod setup;
 mod snapshot;
 mod sys;
 mod theme;
 mod tray;
 mod ui;
 mod update;
+mod web;
 mod win;
 mod worker;
 
@@ -45,6 +47,13 @@ fn main() {
             std::process::exit(1);
         }
         return;
+    }
+
+    if args.iter().any(|a| a == "--uninstall") {
+        return setup::run(setup::Mode::Uninstall);
+    }
+    if setup::wanted(&args) {
+        return setup::run(setup::Mode::Install);
     }
 
     // Started by the previous version after it put this exe in place: let it quit first.
@@ -73,5 +82,6 @@ fn main() {
     }
 
     update::cleanup();
-    app::run(args.iter().any(|a| a == "--autostart") || updated.is_some(), updated.is_some());
+    let flag = |f: &str| args.iter().any(|a| a == f);
+    app::run(flag("--autostart") || updated.is_some(), updated.is_some(), flag("--installed"));
 }

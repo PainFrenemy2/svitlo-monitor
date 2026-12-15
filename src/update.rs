@@ -150,7 +150,7 @@ fn old_copy(exe: &Path) -> PathBuf {
 
 /// A running exe cannot be overwritten but can be renamed: `exe` moves aside to
 /// `exe.old` and `new` is copied in its place. On failure everything is put back.
-fn swap(exe: &Path, new: &Path) -> Result<(), String> {
+pub fn swap(exe: &Path, new: &Path) -> Result<(), String> {
     let old = old_copy(exe);
     let _ = std::fs::remove_file(&old);
     std::fs::rename(exe, &old).map_err(|e| e.to_string())?;
@@ -186,7 +186,7 @@ pub fn install(u: &Update) -> Result<(), String> {
 
 /// Starts `exe` with `args`, detached. Straight Win32: `std::process::Command` would cost
 /// tens of kilobytes of code for nothing used here.
-fn start(exe: &Path, args: &str) -> Result<(), String> {
+pub fn start(exe: &Path, args: &str) -> Result<(), String> {
     let path: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
     let mut line: Vec<u16> = "\"".encode_utf16().chain(path[..path.len() - 1].iter().copied()).collect();
     line.extend(format!("\" {args}").encode_utf16().chain([0]));

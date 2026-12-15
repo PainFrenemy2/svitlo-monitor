@@ -41,15 +41,25 @@ pub fn trim_memory() {
 
 // ---------------------------------------------------------------- registry helpers
 
-fn reg_string(root: HKEY, key: PCWSTR, value: PCWSTR) -> Option<String> {
+pub fn reg_string(root: HKEY, key: PCWSTR, value: PCWSTR) -> Option<String> {
+    reg_string_in(root, key, value, RRF_RT_REG_SZ)
+}
+
+/// A string from the 32-bit view of the registry, where 32-bit installers (EdgeUpdate)
+/// keep their entries.
+pub fn reg_string_32(root: HKEY, key: PCWSTR, value: PCWSTR) -> Option<String> {
+    reg_string_in(root, key, value, RRF_RT_REG_SZ | RRF_SUBKEY_WOW6432KEY)
+}
+
+fn reg_string_in(root: HKEY, key: PCWSTR, value: PCWSTR, flags: REG_ROUTINE_FLAGS) -> Option<String> {
     unsafe {
         let mut size = 0u32;
-        if RegGetValueW(root, key, value, RRF_RT_REG_SZ, None, None, Some(&mut size)).is_err() || size == 0 {
+        if RegGetValueW(root, key, value, flags, None, None, Some(&mut size)).is_err() || size == 0 {
             return None;
         }
         let mut buf = vec![0u16; size as usize / 2 + 1];
         let mut size = (buf.len() * 2) as u32;
-        RegGetValueW(root, key, value, RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as *mut c_void), Some(&mut size))
+        RegGetValueW(root, key, value, flags, None, Some(buf.as_mut_ptr() as *mut c_void), Some(&mut size))
             .is_ok()
             .then(|| {
                 let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
@@ -58,12 +68,16 @@ fn reg_string(root: HKEY, key: PCWSTR, value: PCWSTR) -> Option<String> {
     }
 }
 
-fn reg_set_string(root: HKEY, key: PCWSTR, value: PCWSTR, data: &str) -> bool {
+pub fn reg_set_string(root: HKEY, key: PCWSTR, value: PCWSTR, data: &str) -> bool {
     let wide: Vec<u16> = data.encode_utf16().chain([0]).collect();
     unsafe {
         RegSetKeyValueW(root, key, value, REG_SZ.0, Some(wide.as_ptr() as *const c_void), (wide.len() * 2) as u32)
             .is_ok()
     }
+}
+
+pub fn reg_set_dword(root: HKEY, key: PCWSTR, value: PCWSTR, data: u32) -> bool {
+    unsafe { RegSetKeyValueW(root, key, value, REG_DWORD.0, Some(&data as *const u32 as *const c_void), 4).is_ok() }
 }
 
 fn reg_binary_first_byte(root: HKEY, key: PCWSTR, value: PCWSTR) -> Option<u8> {
@@ -95,13 +109,27 @@ pub fn autostart_enabled() -> bool {
 }
 
 pub fn set_autostart(on: bool) {
+    set_autostart_to(&exe_path(), on);
+}
+
+/// Autostart of `exe`. Turning it on also clears "disabled" set in Task Manager's Startup
+/// apps, which lists the entry under the exe's name and icon.
+pub fn set_autostart_to(exe: &str, on: bool) {
     unsafe {
         if on {
-            reg_set_string(HKEY_CURRENT_USER, RUN, RUN_VALUE, &run_command());
+            reg_set_string(HKEY_CURRENT_USER, RUN, RUN_VALUE, &format!("\"{exe}\" --autostart"));
             let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, APPROVED, RUN_VALUE);
         } else {
             let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, RUN_VALUE);
         }
+    }
+}
+
+/// Removes every trace of autostart, Task Manager's switch included (uninstall).
+pub fn forget_autostart() {
+    set_autostart(false);
+    unsafe {
+        let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, APPROVED, RUN_VALUE);
     }
 }
 

@@ -25,6 +25,7 @@ use crate::notify::{Notifier, Toast};
 use crate::providers::{self, AddrRow, LookupError, Verdict};
 use crate::schedule::{Plan, Power, QUEUES, status};
 use crate::settings::{self, Settings};
+use crate::setup;
 use crate::sys;
 use crate::theme::{self, Palette};
 use crate::tray::{IconState, Tray, WM_TRAY};
@@ -68,6 +69,8 @@ pub struct App {
     pub pal: &'static Palette,
     pub flyout: Option<Box<Flyout>>,
     pub settings: Option<Box<Settings>>,
+    /// The address search going on in a browser window, with its id.
+    pub web: Option<(u32, crate::web::Search)>,
     /// The state in words, on each chosen taskbar.
     pub labels: Vec<Label>,
     /// Finds the clock on other monitors' taskbars while labels sit there.
@@ -115,7 +118,7 @@ pub fn try_app() -> Option<&'static mut App> {
     (!p.is_null()).then(|| unsafe { &mut *p })
 }
 
-fn register_class(instance: HINSTANCE, name: PCWSTR, proc: WNDPROC, icon: bool) {
+pub fn register_class(instance: HINSTANCE, name: PCWSTR, proc: WNDPROC, icon: bool) {
     unsafe {
         let (big, small) = if icon {
             (
@@ -150,14 +153,16 @@ fn register_class(instance: HINSTANCE, name: PCWSTR, proc: WNDPROC, icon: bool) 
 }
 
 /// Runs the tray app until the user quits.
-/// `autostart`: started with Windows (no panel); `updated`: started by the previous version.
-pub fn run(autostart: bool, updated: bool) {
+/// `autostart`: started with Windows (no panel); `updated`: started by the previous version;
+/// `installed`: started by the installer, which already set up autostart as the user chose.
+pub fn run(autostart: bool, updated: bool, installed: bool) {
     unsafe {
         let instance: HINSTANCE = GetModuleHandleW(None).map(Into::into).unwrap_or_default();
         register_class(instance, HOST_CLASS, Some(host_proc), true);
         register_class(instance, flyout::CLASS, Some(flyout::proc), true);
         register_class(instance, settings::CLASS, Some(settings::proc), true);
         register_class(instance, label::CLASS, Some(label::proc), false);
+        register_class(instance, crate::web::CLASS, Some(crate::web::proc), true);
         sys::allow_dark_menus();
 
         let Ok(host) = CreateWindowExW(
@@ -197,6 +202,7 @@ pub fn run(autostart: bool, updated: bool) {
             pal: theme::app_palette(),
             flyout: None,
             settings: None,
+            web: None,
             labels: Vec::new(),
             clock: None,
             upgrade: None,
@@ -220,9 +226,14 @@ pub fn run(autostart: bool, updated: bool) {
 
         if first_run {
             app.cfg.save();
-            sys::set_autostart(true);
-        } else {
+            if !installed && !setup::installed_elsewhere() {
+                sys::set_autostart(true);
+            }
+        } else if !setup::installed_elsewhere() {
             sys::refresh_autostart_path();
+        }
+        if setup::is_installed_copy() {
+            setup::register_entry();
         }
         // Baselines, so start-up itself never produces notifications.
         app.notifier.plan_updated(&app.plan, &app.cfg, &now);

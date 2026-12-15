@@ -107,7 +107,12 @@ fn base_dir(var: &str) -> PathBuf {
 }
 
 fn settings_path() -> PathBuf {
-    base_dir("APPDATA").join("settings.ini")
+    roaming_dir().join("settings.ini")
+}
+
+/// `%APPDATA%\SvitloMonitor`: the settings.
+pub fn roaming_dir() -> PathBuf {
+    base_dir("APPDATA")
 }
 
 /// `%LOCALAPPDATA%\SvitloMonitor`: the schedule cache and downloaded updates.

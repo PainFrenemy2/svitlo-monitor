@@ -276,6 +276,44 @@ impl Gfx {
             Ok(geo)
         }
     }
+
+    /// A house (roof with a chimney, walls) with its window cut out, fitted into a square
+    /// at (`x`, `y`) of side `s`; the window's rectangle comes with it.
+    pub fn house(&self, x: f32, y: f32, s: f32) -> Result<(ID2D1PathGeometry, Rect)> {
+        // On a 24-unit grid: the roof rises from eaves at 11.4 to 2.5 (slope 0.89), the
+        // chimney stands on it between x 15.5 and 18.5.
+        const BODY: [(f32, f32); 11] = [
+            (12.0, 2.5),
+            (15.5, 5.6),
+            (15.5, 3.6),
+            (18.5, 3.6),
+            (18.5, 8.3),
+            (22.0, 11.4),
+            (19.5, 11.4),
+            (19.5, 21.5),
+            (4.5, 21.5),
+            (4.5, 11.4),
+            (2.0, 11.4),
+        ];
+        const WINDOW: (f32, f32, f32, f32) = (8.0, 12.2, 16.0, 19.0);
+        let k = s / 24.0;
+        let p = |(px, py): (f32, f32)| Vector2 { x: x + px * k, y: y + py * k };
+        unsafe {
+            let geo = self.d2d.CreatePathGeometry()?;
+            let sink = geo.Open()?;
+            sink.SetFillMode(D2D1_FILL_MODE_ALTERNATE);
+            sink.BeginFigure(p(BODY[0]), D2D1_FIGURE_BEGIN_FILLED);
+            let rest: Vec<Vector2> = BODY[1..].iter().map(|&q| p(q)).collect();
+            sink.AddLines(&rest);
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            let (l, t, r, b) = WINDOW;
+            sink.BeginFigure(p((l, t)), D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLines(&[p((r, t)), p((r, b)), p((l, b))]);
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close()?;
+            Ok((geo, Rect::new(x + l * k, y + t * k, (r - l) * k, (b - t) * k)))
+        }
+    }
 }
 
 pub struct Offscreen {
@@ -414,6 +452,31 @@ impl<'a> Canvas<'a> {
             };
             let rr = D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: radius, radiusY: radius };
             self.rt.FillRoundedRectangle(&rr, &brush);
+        }
+    }
+
+    /// Light falling on a rounded rectangle from a point: `c` at (`cx`, `cy`), fading out
+    /// at `reach`.
+    pub fn round_glow(&self, r: Rect, radius: f32, cx: f32, cy: f32, reach: f32, c: Color) {
+        unsafe {
+            let stops = [
+                D2D1_GRADIENT_STOP { position: 0.0, color: d2c(c) },
+                D2D1_GRADIENT_STOP { position: 0.45, color: d2c(c.alpha(0.45)) },
+                D2D1_GRADIENT_STOP { position: 1.0, color: d2c(c.alpha(0.0)) },
+            ];
+            let Ok(coll) = self.rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else {
+                return;
+            };
+            let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                center: Vector2 { x: cx, y: cy },
+                gradientOriginOffset: Vector2 { x: 0.0, y: 0.0 },
+                radiusX: reach,
+                radiusY: reach,
+            };
+            if let Ok(brush) = self.rt.CreateRadialGradientBrush(&props, None, &coll) {
+                let rr = D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: radius, radiusY: radius };
+                self.rt.FillRoundedRectangle(&rr, &brush);
+            }
         }
     }
 

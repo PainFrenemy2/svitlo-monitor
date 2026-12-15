@@ -147,6 +147,9 @@ pub enum Verdict {
     NotFound,
 }
 
+/// What the rows say about the address: rows of the typed house when it is among them,
+/// else all of them. Rows that all agree settle it, whatever their streets: a village
+/// searched by its name alone is often on a single queue.
 pub fn verdict(rows: &[AddrRow], house: &str) -> Verdict {
     if rows.is_empty() {
         return Verdict::NotFound;
@@ -154,14 +157,49 @@ pub fn verdict(rows: &[AddrRow], house: &str) -> Verdict {
     let by_house: Vec<&AddrRow> = rows.iter().filter(|r| house_matches(&r.houses, house)).collect();
     let pool: Vec<&AddrRow> = if by_house.is_empty() { rows.iter().collect() } else { by_house };
     let first = pool[0].queue;
-    let streets_agree = pool.iter().all(|r| r.street == pool[0].street && r.city == pool[0].city);
-    if pool.iter().all(|r| r.queue == first) && (streets_agree || !house.trim().is_empty()) {
+    if pool.iter().all(|r| r.queue == first) {
         return match first {
             Some(q) => Verdict::Queue(q),
             None => Verdict::NotInvolved,
         };
     }
     Verdict::Ambiguous
+}
+
+/// The rows of one queue in a search without a street.
+#[derive(Debug, PartialEq, Eq)]
+pub struct QueueGroup {
+    pub queue: Option<usize>,
+    /// Its first row: picking the group picks that row's queue.
+    pub first: usize,
+    pub rows: usize,
+    /// Streets (with the place when the search found several places), in table order.
+    pub places: Vec<String>,
+}
+
+/// Rows gathered by queue, the most common first: a village is mostly on one queue, with
+/// a few streets on another.
+pub fn by_queue(rows: &[AddrRow]) -> Vec<QueueGroup> {
+    let several = rows.iter().any(|r| r.city != rows[0].city);
+    let mut groups: Vec<QueueGroup> = Vec::new();
+    for (i, r) in rows.iter().enumerate() {
+        let place = match (several, r.street.is_empty()) {
+            (_, true) => r.city.clone(),
+            (true, false) => format!("{}, {}", r.city, r.street),
+            (false, false) => r.street.clone(),
+        };
+        match groups.iter_mut().find(|g| g.queue == r.queue) {
+            Some(g) => {
+                g.rows += 1;
+                if !g.places.contains(&place) {
+                    g.places.push(place);
+                }
+            }
+            None => groups.push(QueueGroup { queue: r.queue, first: i, rows: 1, places: vec![place] }),
+        }
+    }
+    groups.sort_by(|a, b| b.rows.cmp(&a.rows).then(a.first.cmp(&b.first)));
+    groups
 }
 
 /// Strips tags and decodes the common HTML entities; collapses whitespace.
@@ -255,6 +293,26 @@ mod tests {
         assert_eq!(verdict(&[], "1"), Verdict::NotFound);
         let same = vec![row("Заводська", "1, 2", Some(4)), row("Заводська", "22", Some(4))];
         assert_eq!(verdict(&same, ""), Verdict::Queue(4));
+        // A village by its name alone: different streets, one queue.
+        let village = vec![row("Миру", "1, 2", Some(6)), row("Садова", "3", Some(6)), row("", "5", Some(6))];
+        assert_eq!(verdict(&village, ""), Verdict::Queue(6));
+    }
+
+    #[test]
+    fn a_village_on_two_queues() {
+        let mut rows = vec![
+            row("Миру", "1, 2", Some(6)),
+            row("Садова", "3", Some(9)),
+            row("Миру", "4", Some(6)),
+            row("Лісова", "1", Some(6)),
+        ];
+        let g = by_queue(&rows);
+        assert_eq!(g.len(), 2);
+        assert_eq!((g[0].queue, g[0].first, g[0].rows, g[0].places.join(", ")), (Some(6), 0, 3, "Миру, Лісова".into()));
+        assert_eq!((g[1].queue, g[1].first, g[1].places.join(", ")), (Some(9), 1, "Садова".into()));
+        // Several places found: each street says where it is.
+        rows[1].city = "Боголюби".into();
+        assert_eq!(by_queue(&rows)[1].places, ["Боголюби, Садова"]);
     }
 
     #[test]

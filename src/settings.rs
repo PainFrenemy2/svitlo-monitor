@@ -19,7 +19,7 @@ use crate::config::{AddrOutcome, Config, LabelOn, MAX_QUEUES, WARN_CHOICES};
 use crate::fmt;
 use crate::gfx::{Align, Font, Rect, glyph};
 use crate::kyiv::Now;
-use crate::providers::{self, AddrRow, LookupError, REGIONS, Verdict, verdict};
+use crate::providers::{self, AddrRow, LookupError, QueueGroup, REGIONS, Verdict, verdict};
 use crate::schedule::{Plan, QUEUES, intervals};
 use crate::sys::{self, Monitor};
 use crate::theme::Palette;
@@ -35,7 +35,7 @@ const WM_EDIT_ENTER: u32 = WM_APP + 20;
 const WM_EDIT_TAB: u32 = WM_APP + 21;
 const TIMER_ANIM: usize = 1;
 const EDIT_ID: usize = 100;
-const PLACEHOLDERS: [&str; 3] = ["напр. Луцьк", "напр. Шевченка", "напр. 12"];
+const PLACEHOLDERS: [&str; 3] = ["напр. Луцьк", "необов’язково", ""];
 pub const REPO: &str = "https://github.com/PainFrenemy2/svitlo-monitor";
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -64,7 +64,13 @@ pub enum Hit {
 pub enum Lookup {
     Idle,
     Busy,
-    Found { rows: Vec<AddrRow>, verdict: Verdict, outcome: Option<AddrOutcome> },
+    Found {
+        rows: Vec<AddrRow>,
+        verdict: Verdict,
+        outcome: Option<AddrOutcome>,
+    },
+    /// The site lets only browsers in: the search goes on in a browser window.
+    Web,
     Blocked,
     Failed(String),
     Invalid(&'static str),
@@ -269,16 +275,15 @@ fn input_box(ui: &mut Ui<Hit>, r: Rect, i: usize, m: &Model) {
 fn lookup_status(ui: &mut Ui<Hit>, m: &Model, r: Rect) {
     let p = ui.p;
     let (g, color, text): (Option<char>, _, String) = match m.lookup {
-        Lookup::Idle => (None, p.text3, "Дані з сайту обленерго; можна частину назви: «Шевч»".into()),
-        Lookup::Busy => {
+        Lookup::Idle => (None, p.text3, "Досить назви села чи міста; вулиця й будинок уточнюють".into()),
+        Lookup::Busy | Lookup::Web => {
             ui.spinner(r.x + 8.0, r.cy(), 6.0, m.t, p.text2);
-            ui.text(
-                "Шукаємо на сайті обленерго…",
-                Rect::new(r.x + 22.0, r.y, r.w - 22.0, r.h),
-                SMALL,
-                p.text2,
-                Align::Start,
-            );
+            let text = if matches!(m.lookup, Lookup::Web) {
+                "Шукаємо у вікні сайту обленерго…"
+            } else {
+                "Шукаємо на сайті обленерго…"
+            };
+            ui.text(text, Rect::new(r.x + 22.0, r.y, r.w - 22.0, r.h), SMALL, p.text2, Align::Start);
             return;
         }
         Lookup::Found { rows, verdict, outcome } => match verdict {
@@ -304,18 +309,29 @@ fn lookup_status(ui: &mut Ui<Hit>, m: &Model, r: Rect) {
             }
             Verdict::NotInvolved => (Some(glyph::INFO), p.text2, "Адреса не входить у графіки відключень".into()),
             Verdict::Ambiguous => {
-                let what = if m.cfg.house.trim().is_empty() {
-                    "Вкажіть будинок або оберіть"
-                } else {
-                    "Оберіть свою адресу"
+                let text = match result_list(m.lookup, &m.cfg.street) {
+                    Some(ResultList::Groups(g)) => match g[0].queue {
+                        Some(q) if g[0].rows * 10 >= rows.len() * 6 => {
+                            format!("Здебільшого {} — оберіть або вкажіть вулицю", QUEUES[q])
+                        }
+                        _ => "Кілька черг — оберіть або вкажіть вулицю".into(),
+                    },
+                    _ => {
+                        let what = if m.cfg.house.trim().is_empty() {
+                            "Вкажіть будинок або оберіть"
+                        } else {
+                            "Оберіть"
+                        };
+                        format!("{what}: {}", fmt::count(rows.len(), "збіг", "збіги", "збігів"))
+                    }
                 };
-                (Some(glyph::INFO), p.text2, format!("{what} ({} збігів)", rows.len()))
+                (Some(glyph::INFO), p.text2, text)
             }
             Verdict::NotFound => {
                 (Some(glyph::WARNING), p.orange, "Нічого не знайдено — спробуйте частину назви".into())
             }
         },
-        Lookup::Blocked => (Some(glyph::WARNING), p.orange, "Сайт обленерго зараз не пускає програми".into()),
+        Lookup::Blocked => (Some(glyph::WARNING), p.orange, "Сайт обленерго пускає лише браузери".into()),
         Lookup::Failed(e) => (Some(glyph::WARNING), p.orange, format!("Не вдалося: {e}")),
         Lookup::Invalid(msg) => (Some(glyph::WARNING), p.orange, (*msg).into()),
     };
@@ -330,9 +346,77 @@ fn lookup_status(ui: &mut Ui<Hit>, m: &Model, r: Rect) {
     ui.para(&text, tx, r.cy() - th / 2.0, tw, SMALL, if g.is_some() { color } else { p.text3 });
 }
 
+/// Lines of the result list: the rows, or for a search without a street that the rows do
+/// not settle, one line per queue.
+enum ResultList<'a> {
+    Rows(&'a [AddrRow]),
+    Groups(Vec<QueueGroup>),
+}
+
+impl ResultList<'_> {
+    fn len(&self) -> usize {
+        match self {
+            ResultList::Rows(r) => r.len(),
+            ResultList::Groups(g) => g.len(),
+        }
+    }
+}
+
+fn result_list<'a>(lookup: &'a Lookup, street: &str) -> Option<ResultList<'a>> {
+    let Lookup::Found { rows, verdict, .. } = lookup else { return None };
+    if rows.is_empty() {
+        None
+    } else if *verdict == Verdict::Ambiguous && street.trim().is_empty() {
+        Some(ResultList::Groups(providers::by_queue(rows)))
+    } else {
+        Some(ResultList::Rows(rows))
+    }
+}
+
+/// The queue badge at the end of a result line.
+fn queue_badge(ui: &mut Ui<Hit>, r: Rect, queue: Option<usize>, selected: bool) {
+    let p = ui.p;
+    let badge = Rect::new(r.r() - 52.0, r.y + 3.0, 44.0, r.h - 6.0);
+    match queue {
+        Some(q) => {
+            ui.round(badge, 4.0, if selected { p.accent } else { p.card2 });
+            ui.text(QUEUES[q], badge, SMALL.semibold(), if selected { p.on_accent } else { p.text }, Align::Center);
+        }
+        None => ui.text(
+            "не залуч.",
+            Rect::new(badge.x - 20.0, badge.y, badge.w + 20.0, badge.h),
+            CAPTION,
+            p.text3,
+            Align::End,
+        ),
+    }
+}
+
 fn lookup_results(ui: &mut Ui<Hit>, m: &Model) {
     let p = ui.p;
     let area = Rect::new(IX, RESULTS_Y, IW, VISIBLE_ROWS as f32 * ROW_H);
+    let list = result_list(m.lookup, &m.cfg.street);
+    if let Some(ResultList::Groups(groups)) = &list {
+        let first = m.scroll.min(groups.len().saturating_sub(VISIBLE_ROWS));
+        for (k, g) in groups.iter().enumerate().skip(first).take(VISIBLE_ROWS) {
+            let r = Rect::new(area.x - 6.0, area.y + (k - first) as f32 * ROW_H, area.w + 12.0, ROW_H - 3.0);
+            let selected = g.queue.is_some_and(|q| m.cfg.queues.contains(&q));
+            if g.queue.is_some() {
+                ui.zone(r, Hit::Result(g.first));
+            }
+            if selected {
+                ui.round(r, 6.0, p.accent.alpha(0.16));
+            } else if ui.is_hover(Hit::Result(g.first)) {
+                ui.round(r, 6.0, p.hover);
+            }
+            let shown = g.places.iter().take(3).map(String::as_str).collect::<Vec<_>>().join(", ");
+            let more = g.places.len().saturating_sub(3);
+            let text = if more > 0 { format!("{shown} та ще {more}") } else { shown };
+            ui.text(&text, Rect::new(r.x + 8.0, r.y, r.w - 72.0, r.h), SMALL, p.text, Align::Start);
+            queue_badge(ui, r, g.queue, selected);
+        }
+        return;
+    }
     match m.lookup {
         Lookup::Found { rows, .. } if !rows.is_empty() => {
             // One street: list just the houses; several: show where each row is.
@@ -367,26 +451,7 @@ fn lookup_results(ui: &mut Ui<Hit>, m: &Model) {
                         Align::Start,
                     );
                 }
-                let badge = Rect::new(r.r() - 52.0, r.y + 3.0, 44.0, r.h - 6.0);
-                match row.queue {
-                    Some(q) => {
-                        ui.round(badge, 4.0, if selected { p.accent } else { p.card2 });
-                        ui.text(
-                            QUEUES[q],
-                            badge,
-                            SMALL.semibold(),
-                            if selected { p.on_accent } else { p.text },
-                            Align::Center,
-                        );
-                    }
-                    None => ui.text(
-                        "не залуч.",
-                        Rect::new(badge.x - 20.0, badge.y, badge.w + 20.0, badge.h),
-                        CAPTION,
-                        p.text3,
-                        Align::End,
-                    ),
-                }
+                queue_badge(ui, r, row.queue, selected);
             }
             if rows.len() > VISIBLE_ROWS {
                 // Scroll indicator.
@@ -399,7 +464,7 @@ fn lookup_results(ui: &mut Ui<Hit>, m: &Model) {
         }
         Lookup::Blocked => {
             let h = ui.para(
-                "Це захист сайту від ботів (перевірка «я не робот»), а не збій Світла. Знайдіть адресу на сайті й позначте підчергу вище. Адресу перевірятимемо раз на день і підставимо чергу самі, щойно сайт відкриється.",
+                "Знайдіть адресу на сайті й позначте підчергу вище. Світло перевірятиме адресу раз на день і саме підставить чергу, щойно сайт відповість.",
                 area.x,
                 area.y,
                 area.w,
@@ -547,7 +612,7 @@ fn window_text(hwnd: HWND) -> String {
     }
 }
 
-fn set_caption_colors(hwnd: HWND, p: &Palette) {
+pub fn set_caption_colors(hwnd: HWND, p: &Palette) {
     unsafe {
         let dark = BOOL(p.dark as i32);
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const _, 4);
@@ -712,8 +777,8 @@ impl App {
     fn settings_find(&mut self) {
         let Some(s) = self.settings.as_mut() else { return };
         let [city, street, house] = s.edits.map(window_text);
-        if city.chars().count() < 2 || street.chars().count() < 2 {
-            s.lookup = Lookup::Invalid("Вкажіть населений пункт і вулицю");
+        if city.trim().chars().count() < 2 {
+            s.lookup = Lookup::Invalid("Вкажіть населений пункт");
             s.s.invalidate();
             return;
         }
@@ -757,11 +822,23 @@ impl App {
                 };
                 Lookup::Found { rows, verdict: v, outcome }
             }
-            Err(LookupError::Blocked) => Lookup::Blocked,
+            // The site lets only browsers in: the search goes on in one, on its page.
+            Err(LookupError::Blocked) => match self.settings.as_ref().map(|s| s.s.hwnd) {
+                Some(owner) if self.web_search(id, owner) => Lookup::Web,
+                _ => Lookup::Blocked,
+            },
             Err(LookupError::Other(e)) => Lookup::Failed(e),
         };
         if let Some(s) = self.settings.as_mut() {
             s.lookup = state;
+            s.s.invalidate();
+        }
+    }
+
+    /// The browser window of search `id` closed without an answer.
+    pub fn web_ended(&mut self, id: u32) {
+        if let Some(s) = self.settings.as_mut().filter(|s| s.lookup_id == id && matches!(s.lookup, Lookup::Web)) {
+            s.lookup = Lookup::Blocked;
             s.s.invalidate();
         }
     }
@@ -996,9 +1073,9 @@ impl App {
             }
             WM_MOUSEWHEEL => {
                 let s = self.settings.as_mut()?;
-                if let Lookup::Found { rows, .. } = &s.lookup {
+                if let Some(list) = result_list(&s.lookup, &self.cfg.street) {
                     let delta = ((wp.0 >> 16) & 0xFFFF) as i16;
-                    let max = rows.len().saturating_sub(VISIBLE_ROWS);
+                    let max = list.len().saturating_sub(VISIBLE_ROWS);
                     s.scroll = if delta > 0 { s.scroll.saturating_sub(1) } else { (s.scroll + 1).min(max) };
                     s.s.invalidate();
                 }
@@ -1042,7 +1119,7 @@ impl App {
             },
             WM_TIMER if wp.0 == TIMER_ANIM => {
                 let s = self.settings.as_ref()?;
-                if !matches!(s.lookup, Lookup::Busy) {
+                if !matches!(s.lookup, Lookup::Busy | Lookup::Web) {
                     unsafe {
                         let _ = KillTimer(Some(hwnd), TIMER_ANIM);
                     }

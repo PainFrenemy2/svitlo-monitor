@@ -1,6 +1,6 @@
 [package]
 name = "svitlo"
-version = "1.2.0"
+version = "1.3.0"
 edition = "2024"
 description = "Світло — монітор графіків відключень електроенергії в треї Windows"
 license = "MIT"
@@ -17,6 +17,8 @@ path = "src/main.rs"
 [dependencies]
 png = "0.18.1"
 windows-numerics = "0.101"
+# The COM macros of the browser search (`#[interface]`, `#[implement]`) expand to it.
+windows-core = "0.101"
 
 [dependencies.windows]
 version = "0.101.0"

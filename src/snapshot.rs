@@ -167,6 +167,17 @@ fn panel(g: &Gfx, dir: &Path, s: &Shot) -> Result<(), String> {
     })
 }
 
+/// The address search a settings shot shows.
+#[derive(Clone, Copy, PartialEq)]
+enum Search {
+    /// A street with a house: the queue was found and chosen.
+    Street,
+    /// A village by its name alone, on two queues.
+    Village,
+    /// The site turned the app away.
+    Blocked,
+}
+
 fn settings_shot(
     g: &Gfx,
     dir: &Path,
@@ -174,37 +185,48 @@ fn settings_shot(
     dark: bool,
     queues: &[usize],
     upgrade: Option<(&str, bool)>,
-    blocked: bool,
+    search: Search,
 ) -> Result<(), String> {
     let p = if dark { &DARK } else { &LIGHT };
     let plan = sample_plan();
+    let village = search == Search::Village;
+    let (city, street, house) =
+        if village { ("Боголюби", "", "") } else { ("Луцьк", "Шевченка", "26а") };
     let cfg = Config {
         queues: queues.to_vec(),
-        city: "Луцьк".into(),
-        street: "Шевченка".into(),
-        house: "26а".into(),
+        city: city.into(),
+        street: street.into(),
+        house: house.into(),
         ..Config::default()
     };
-    let row = |houses: &str, q: Option<usize>| AddrRow {
-        city: "Луцьк".into(),
-        street: "Шевченка".into(),
+    let row = |street: &str, houses: &str, q: Option<usize>| AddrRow {
+        city: city.into(),
+        street: street.into(),
         houses: houses.into(),
         queue: q,
     };
-    let rows = vec![
-        row("-Чернишевського, 11, 26, 26 Б, 26а, 30, 34", Some(4)),
-        row("1, 3", Some(0)),
-        row("10, 2, 4, 5, 6", None),
-        row("12", Some(3)),
-        row("13, 13 А, 13А", Some(0)),
-        row("14, 18, 9", Some(6)),
-    ];
+    let rows = if village {
+        ["Миру", "Садова", "Лісова", "Шкільна", "Польова", "Нова", "Зарічна"]
+            .iter()
+            .map(|s| row(s, "1, 2, 3", Some(6)))
+            .chain([row("Лесі Українки", "4, 6", Some(9)), row("Шевченка", "1-17", Some(9))])
+            .collect()
+    } else {
+        vec![
+            row(street, "-Чернишевського, 11, 26, 26 Б, 26а, 30, 34", Some(4)),
+            row(street, "1, 3", Some(0)),
+            row(street, "10, 2, 4, 5, 6", None),
+            row(street, "12", Some(3)),
+            row(street, "13, 13 А, 13А", Some(0)),
+            row(street, "14, 18, 9", Some(6)),
+        ]
+    };
     let outcome =
         if queues.len() > 1 { crate::config::AddrOutcome::Added } else { crate::config::AddrOutcome::Selected };
-    let lookup = if blocked {
-        Lookup::Blocked
-    } else {
-        Lookup::Found { rows, verdict: Verdict::Queue(4), outcome: Some(outcome) }
+    let lookup = match search {
+        Search::Blocked => Lookup::Blocked,
+        Search::Village => Lookup::Found { rows, verdict: Verdict::Ambiguous, outcome: None },
+        Search::Street => Lookup::Found { rows, verdict: Verdict::Queue(4), outcome: Some(outcome) },
     };
     let m = settings::Model {
         cfg: &cfg,
@@ -212,11 +234,11 @@ fn settings_shot(
         now: Now::at(Date::new(2026, 12, 14), 16, 48),
         lookup: &lookup,
         scroll: 0,
-        focus: Some(2),
+        focus: Some(if village { 0 } else { 2 }),
         monitors: &[],
         autostart: true,
         t: 0.0,
-        fields: Some(["Луцьк", "Шевченка", "26а"]),
+        fields: Some([city, street, house]),
         upgrade,
     };
     render_to_png(g, p, &dir.join(format!("{name}.png")), settings::W, settings::H, |ui| settings::paint(ui, &m))
@@ -341,13 +363,30 @@ pub fn run(dir: &Path) -> Result<(), String> {
     for s in &shots {
         panel(&g, dir, s)?;
     }
-    settings_shot(&g, dir, "settings-dark", true, &[4], None, false)?;
-    settings_shot(&g, dir, "settings-light", false, &[4], None, false)?;
-    settings_shot(&g, dir, "settings-multi", true, &[4, 9], None, false)?;
-    settings_shot(&g, dir, "settings-update", true, &[4], Some(("1.3.0", true)), true)?;
+    settings_shot(&g, dir, "settings-dark", true, &[4], None, Search::Street)?;
+    settings_shot(&g, dir, "settings-light", false, &[4], None, Search::Street)?;
+    settings_shot(&g, dir, "settings-multi", true, &[4, 9], None, Search::Street)?;
+    settings_shot(&g, dir, "settings-update", true, &[4], Some(("1.3.0", true)), Search::Blocked)?;
+    settings_shot(&g, dir, "settings-village", true, &[], None, Search::Village)?;
+    use crate::setup::{self, Mode, Stage};
+    let failed = Stage::Failed("файл зайнятий іншою програмою".into());
+    let setups: [(&str, bool, Mode, Option<&str>, &Stage); 6] = [
+        ("setup-install", true, Mode::Install, None, &Stage::Ask),
+        ("setup-install-light", false, Mode::Install, None, &Stage::Ask),
+        ("setup-upgrade", true, Mode::Install, Some("1.2.0"), &Stage::Ask),
+        ("setup-installed", true, Mode::Install, Some(env!("CARGO_PKG_VERSION")), &Stage::Ask),
+        ("setup-failed", true, Mode::Install, None, &failed),
+        ("setup-uninstall", true, Mode::Uninstall, None, &Stage::Ask),
+    ];
+    for (name, dark, mode, installed, stage) in setups {
+        let v = setup::View { mode, installed, autostart: true, desktop: false, wipe: false, stage };
+        let p = if dark { &DARK } else { &LIGHT };
+        render_to_png(&g, p, &dir.join(format!("{name}.png")), setup::W, v.height(), |ui| setup::paint(ui, &v))?;
+    }
     let plan = sample_plan();
     let d = Date::new(2026, 12, 14);
-    let strips: [Strip; 8] = [
+    let strips: [Strip; 9] = [
+        ("taskbar-noqueue", false, &[], (16, 48), false),
         ("taskbar-calm", false, &[4], (16, 48), false),
         ("taskbar-soon", false, &[4], (18, 7), false),
         ("taskbar-alert", false, &[4], (18, 27), true),

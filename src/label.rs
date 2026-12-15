@@ -1,12 +1,14 @@
 //! State in words on the taskbar, right before the notification area: "Світло до 18:30 /
-//! ще 1 год 42 хв". Turns orange before an outage and red during one, so it is noticed
+//! ще 1 год 42 хв" next to a small house whose window is lit while there is power. The
+//! plate under it turns orange before an outage and red during one, so it is noticed
 //! without opening anything. With several queues every queue gets its own short line.
 //!
 //! The text lives in a small layered child window of Explorer's taskbar. Being part of the
 //! taskbar, it hides with it for full-screen games and slides with an auto-hiding taskbar;
 //! per-pixel alpha lets the taskbar's own material show through.
 
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -20,15 +22,14 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, HWINEVENTHOOK, IUIAutomation, SetWinEventHook, TreeScope_Descendants, UIA_AutomationIdPropertyId,
-    UIA_BoundingRectanglePropertyId, UnhookWinEvent,
+    CUIAutomation, HWINEVENTHOOK, IUIAutomation, IUIAutomationElement, SetWinEventHook, TreeScope_Descendants,
+    UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UnhookWinEvent,
 };
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, Result, w};
-use windows_numerics::Matrix3x2;
 
 use crate::app::{App, WM_LABEL_CLOCK, WM_LABEL_LAYOUT, try_app};
 use crate::config::LabelOn;
@@ -38,7 +39,6 @@ use crate::kyiv::{Date, Now};
 use crate::schedule::{Plan, Power, QUEUES, status};
 use crate::sys;
 use crate::theme::Color;
-use crate::tray::{IconState, draw_icon};
 
 pub const CLASS: PCWSTR = w!("SvitloMonitorLabel");
 
@@ -172,12 +172,7 @@ pub fn content(plan: &Plan, queues: &[usize], now: &Now, warn_min: u32, loading:
 
 /// "ще 2 черги", "ще 5 черг".
 fn more_text(n: usize) -> String {
-    let word = match (n % 10, n % 100) {
-        (1, r) if r != 11 => "чергу",
-        (2..=4, r) if !(12..=14).contains(&r) => "черги",
-        _ => "черг",
-    };
-    format!("ще {n} {word}")
+    format!("ще {}", fmt::count(n, "чергу", "черги", "черг"))
 }
 
 // ====================================================================== drawing
@@ -216,16 +211,64 @@ fn ink(light: bool) -> Ink {
     }
 }
 
-/// Background wash for states that need attention; `blink` alternates the last minutes.
-fn wash(tone: Tone, light: bool, blink: bool) -> Option<Color> {
+/// The plate under the text: quiet glass while all is well, orange before an outage, red
+/// without power; `blink` alternates red and orange in the last minutes.
+fn plate(tone: Tone, light: bool, blink: bool) -> Color {
     let orange = Color::hex(0xFF9F0A).alpha(if light { 0.24 } else { 0.28 });
     let red = Color::hex(0xFF453A).alpha(if light { 0.20 } else { 0.30 });
     match tone {
-        Tone::Soon => Some(orange),
-        Tone::Alert => Some(if blink { red.alpha(1.25) } else { orange }),
-        Tone::Off => Some(red.alpha(0.8)),
-        Tone::Calm | Tone::Muted => None,
+        Tone::Soon => orange,
+        Tone::Alert if blink => red.alpha(1.25),
+        Tone::Alert => orange,
+        Tone::Off => red.alpha(0.8),
+        Tone::Calm | Tone::Muted if light => Color::hex(0xFFFFFF).alpha(0.6),
+        Tone::Calm | Tone::Muted => Color::hex(0xFFFFFF).alpha(0.06),
     }
+}
+
+/// Light in the window of the house; `None`: the window is dark.
+fn window_light(tone: Tone, blink: bool) -> Option<Color> {
+    match tone {
+        Tone::Calm => Some(Color::hex(0xFFC83D)),
+        Tone::Soon => Some(Color::hex(0xFFA51F)),
+        // The last minutes: the light flickers.
+        Tone::Alert => (!blink).then_some(Color::hex(0xFFA51F)),
+        Tone::Off | Tone::Muted => None,
+    }
+}
+
+/// A plate with, while the window is lit, its warm light spilling over it from the house
+/// window at `glow` (x, y, reach).
+#[allow(clippy::too_many_arguments)]
+fn plate_at(c: &Canvas, r: Rect, radius: f32, tone: Tone, light: bool, blink: bool, glow: (f32, f32, f32)) {
+    c.round(r, radius, plate(tone, light, blink));
+    if matches!(tone, Tone::Calm | Tone::Muted) {
+        let rim = if light { Color::hex(0).alpha(0.08) } else { Color::hex(0xFFFFFF).alpha(0.07) };
+        c.round_stroke(r.inset(0.5, 0.5), radius - 0.5, rim, 1.0);
+    }
+    if let Some(lamp) = window_light(tone, blink) {
+        let (x, y, reach) = glow;
+        c.round_glow(r, radius, x, y, reach, lamp.alpha(if light { 0.42 } else { 0.30 }));
+    }
+}
+
+/// A house of `s` DIPs at (`x`, `y`) in the colour of the text, its window lit while
+/// there is power and dark without it.
+fn house(c: &Canvas, tone: Tone, x: f32, y: f32, s: f32, i: &Ink, blink: bool) {
+    use windows::core::Interface;
+    let Ok((g, win)) = c.g.house(x, y, s) else { return };
+    if let Ok(g) = g.cast() {
+        c.geometry(&g, if tone == Tone::Muted { i.muted } else { i.text });
+    }
+    // Unlit, the window is night glass: dark on a white house and on a black one.
+    let night = Color::hex(0x26324A).alpha(if tone == Tone::Muted { 0.6 } else { 1.0 });
+    let pad = s / 24.0 * 1.1;
+    c.fill(win.inset(pad, pad), window_light(tone, blink).unwrap_or(night));
+}
+
+/// Where the light of a house at (`x`, `y`) of side `s` comes from.
+fn lamp_at(x: f32, y: f32, s: f32) -> (f32, f32) {
+    (x + s / 2.0, y + s * 0.65)
 }
 
 fn detail_color(tone: Tone, i: &Ink, blink: bool) -> Color {
@@ -238,32 +281,10 @@ fn detail_color(tone: Tone, i: &Ink, blink: bool) -> Color {
     }
 }
 
-/// The app's tile in the colour of the state, `s` DIPs at (`x`, `y`).
-fn glyph(c: &Canvas, tone: Tone, x: f32, y: f32, s: f32, light: bool, blink: bool) {
-    unsafe { c.rt.SetTransform(&Matrix3x2::translation(x, y)) };
-    match tone {
-        Tone::Calm => draw_icon(c, IconState::On, s, light),
-        Tone::Muted => draw_icon(c, IconState::Idle, s, light),
-        Tone::Off => draw_icon(c, IconState::Off, s, light),
-        Tone::Soon | Tone::Alert => {
-            let red = tone == Tone::Alert && blink;
-            let tile = Rect::new(0.0, 0.0, s, s).inset(s * 0.03, s * 0.03);
-            c.round(tile, s * 0.24, if red { Color::hex(0xE5342A) } else { Color::hex(0xFFA51F) });
-            let bs = s * 0.92;
-            if let Ok(g) = c.g.bolt((s - bs) / 2.0, (s - bs) / 2.0, bs) {
-                use windows::core::Interface;
-                let fill = if red { Color::hex(0xFFFFFF) } else { Color::hex(0x1A1A1A) };
-                c.geometry(&g.cast().unwrap(), fill);
-            }
-        }
-    }
-    c.reset_transform();
-}
-
 const T1: Font = Font::text(12.0).semibold();
 const T2: Font = Font::text(12.0);
-const BIG_GLYPH: f32 = 20.0;
-const SMALL_GLYPH: f32 = 14.0;
+const BIG_HOUSE: f32 = 22.0;
+const SMALL_HOUSE: f32 = 15.0;
 const ROW: f32 = 19.0;
 
 /// Lays out and (with a canvas) draws the label at (`ox`, `oy`) for a taskbar `h` DIPs
@@ -282,36 +303,32 @@ pub fn draw(
 ) -> f32 {
     let i = ink(light);
     let two_rows = h >= 38.0;
+    let at = |r: Rect| Rect::new(ox + r.x, oy + r.y, r.w, r.h);
     let text = |s: &str, r: Rect, f: Font, col: Color| {
         if let Some(c) = c {
-            c.text(s, Rect::new(ox + r.x, oy + r.y, r.w, r.h), f, col, Align::Start, Align::Center);
-        }
-    };
-    let round = |r: Rect, radius: f32, col: Color| {
-        if let Some(c) = c {
-            c.round(Rect::new(ox + r.x, oy + r.y, r.w, r.h), radius, col);
+            c.text(s, at(r), f, col, Align::Start, Align::Center);
         }
     };
     let pill_h = (h - 8.0).clamp(20.0, 40.0);
     let pill_y = (h - pill_h) / 2.0;
 
-    // One queue (or a message): a tile and two lines, like the clock next to it.
+    // One queue (or a message): a house and two lines, like the clock next to it.
     if content.lines.len() == 1 && content.more == 0 {
         let l = &content.lines[0];
         let (w1, _) = g.measure(&l.title, T1);
         let (w2, _) = g.measure(&l.detail, T2);
-        let tx = 8.0 + BIG_GLYPH + 8.0;
+        let (hx, hy) = (9.0, ((h - BIG_HOUSE) / 2.0).round());
+        let tx = hx + BIG_HOUSE + 8.0;
         let tw = if two_rows { w1.max(w2) } else { w1 + 10.0 + w2 };
-        let w = (tx + tw + 10.0).ceil();
-        let pill = Rect::new(1.0, pill_y, w - 2.0, pill_h);
-        if let Some(col) = wash(l.tone, light, blink) {
-            round(pill, 6.0, col);
-        }
-        if hover {
-            round(pill, 6.0, i.hover);
-        }
+        let w = (tx + tw + 11.0).ceil();
         if let Some(c) = c {
-            glyph(c, l.tone, ox + 8.0, oy + (h - BIG_GLYPH) / 2.0, BIG_GLYPH, light, blink);
+            let pill = at(Rect::new(1.0, pill_y, w - 2.0, pill_h));
+            let (lx, ly) = lamp_at(ox + hx, oy + hy, BIG_HOUSE);
+            plate_at(c, pill, 8.0, l.tone, light, blink, (lx, ly, 46.0));
+            if hover {
+                c.round(pill, 8.0, i.hover);
+            }
+            house(c, l.tone, ox + hx, oy + hy, BIG_HOUSE, &i, blink);
         }
         let dc = detail_color(l.tone, &i, blink);
         if two_rows {
@@ -341,7 +358,7 @@ pub fn draw(
                 let name = l.queue.map_or("", |q| QUEUES[q]);
                 let (wq, _) = g.measure(name, T1);
                 let (ws, _) = g.measure(&l.short, T2);
-                (wq, 5.0 + SMALL_GLYPH + 5.0 + wq + 5.0 + ws + 7.0)
+                (wq, 5.0 + SMALL_HOUSE + 5.0 + wq + 5.0 + ws + 7.0)
             }
             Item::More(s) => (0.0, 7.0 + g.measure(s, T2).0 + 7.0),
         }
@@ -355,23 +372,22 @@ pub fn draw(
         x += cw + 4.0;
     }
     let w = (x - 4.0 + 3.0).ceil();
-    if hover {
-        round(Rect::new(1.0, pill_y, w - 2.0, pill_h), 6.0, i.hover);
+    if hover && let Some(c) = c {
+        c.round(at(Rect::new(1.0, pill_y, w - 2.0, pill_h)), 8.0, i.hover);
     }
     for (col, &(cx, cw)) in cols.iter().zip(&widths) {
         for (r, it) in col.iter().enumerate() {
             let top = tops[r];
             match it {
                 Item::Queue(l) => {
-                    if let Some(col) = wash(l.tone, light, blink) {
-                        round(Rect::new(cx, top, cw, ROW), 5.0, col);
-                    }
                     if let Some(c) = c {
-                        let gy = oy + top + (ROW - SMALL_GLYPH) / 2.0;
-                        glyph(c, l.tone, ox + cx + 5.0, gy, SMALL_GLYPH, light, blink);
+                        let (hx, hy) = (ox + cx + 5.0, (oy + top + (ROW - SMALL_HOUSE) / 2.0 - 0.5).round());
+                        let (lx, ly) = lamp_at(hx, hy, SMALL_HOUSE);
+                        plate_at(c, at(Rect::new(cx, top, cw, ROW)), 5.0, l.tone, light, blink, (lx, ly, 26.0));
+                        house(c, l.tone, hx, hy, SMALL_HOUSE, &i, blink);
                     }
                     let (wq, _) = item_w(it);
-                    let qx = cx + 5.0 + SMALL_GLYPH + 5.0;
+                    let qx = cx + 5.0 + SMALL_HOUSE + 5.0;
                     let name = l.queue.map_or("", |q| QUEUES[q]);
                     text(name, Rect::new(qx, top, wq + 2.0, ROW), T1, i.text);
                     let sx = qx + wq + 5.0;
@@ -604,13 +620,13 @@ impl Label {
         (r.right - r.left, r.bottom - r.top)
     }
 
-    /// Time to ask where the clock is: at first, when the taskbar changed size, and once a
-    /// minute anyway (the clock can get wider).
+    /// Time to look for the clock again: at first, when the taskbar changed size, and every
+    /// half a minute anyway (between those the finder watches the clock it found).
     pub fn needs_clock(&self, tick: u64) -> bool {
         self.on_clock()
             && match self.asked {
                 None => true,
-                Some((t, size)) => size != self.bar_size() || tick.saturating_sub(t) >= 60_000,
+                Some((t, size)) => size != self.bar_size() || tick.saturating_sub(t) >= 30_000,
             }
     }
 
@@ -774,8 +790,25 @@ impl Label {
 /// Finds the clock on the taskbars of other monitors, on a thread of its own: UI
 /// Automation must not be called from a thread that owns windows of the UI it reads, and
 /// the labels are part of the taskbar. The thread lives while such labels exist.
+///
+/// A clock once found is watched: the notification bell that comes and goes right of it
+/// (do not disturb turns on with a game, a notification arrives) pushes it aside, so its
+/// position is read again every second. That is one small call; the full search walks
+/// the taskbar and runs only when asked.
 pub struct ClockFinder {
     tx: Sender<isize>,
+}
+
+/// How often a found clock is looked at.
+const WATCH_EVERY: Duration = Duration::from_millis(1000);
+/// A clock nobody asked about for this long has no label any more: it is let go.
+const WATCH_FOR: Duration = Duration::from_secs(90);
+
+struct Watch {
+    bar: isize,
+    clock: IUIAutomationElement,
+    gap: i32,
+    asked: Instant,
 }
 
 impl ClockFinder {
@@ -788,14 +821,50 @@ impl ClockFinder {
             .spawn(move || unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                 if let Ok(uia) = CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER) {
-                    while let Ok(bar) = rx.recv() {
-                        let gap = clock_gap(&uia, HWND(bar as _)).unwrap_or(0);
+                    let post = |bar: isize, gap: i32| {
                         let _ = PostMessageW(
                             Some(HWND(host as _)),
                             WM_LABEL_CLOCK,
                             WPARAM(bar as usize),
                             LPARAM(gap as isize),
                         );
+                    };
+                    let mut watched: Vec<Watch> = Vec::new();
+                    loop {
+                        match rx.recv_timeout(WATCH_EVERY) {
+                            Ok(bar) => {
+                                watched.retain(|w| w.bar != bar);
+                                let found = find_clock(&uia, HWND(bar as _));
+                                post(bar, found.as_ref().map_or(0, |f| f.1));
+                                if let Some((clock, gap)) = found {
+                                    watched.push(Watch { bar, clock, gap, asked: Instant::now() });
+                                }
+                            }
+                            Err(RecvTimeoutError::Timeout) => {
+                                watched.retain(|w| w.asked.elapsed() < WATCH_FOR);
+                                for w in &mut watched {
+                                    let bar = HWND(w.bar as _);
+                                    let gap = match clock_left(&w.clock) {
+                                        Some(left) => rect_of(bar).right - left,
+                                        // Gone (Explorer restarted, the clock was rebuilt):
+                                        // the new one is looked for right away.
+                                        None => match find_clock(&uia, bar) {
+                                            Some((clock, gap)) => {
+                                                w.clock = clock;
+                                                gap
+                                            }
+                                            None => 0,
+                                        },
+                                    };
+                                    if gap != w.gap {
+                                        w.gap = gap;
+                                        post(w.bar, gap);
+                                    }
+                                }
+                                watched.retain(|w| w.gap > 0);
+                            }
+                            Err(RecvTimeoutError::Disconnected) => break,
+                        }
                     }
                 }
                 CoUninitialize();
@@ -809,10 +878,16 @@ impl ClockFinder {
     }
 }
 
-/// Pixels from the taskbar's right edge to the left of its clock. On Windows 11 the clock
-/// and the notification bell next to it are buttons with the automation id
+/// The left edge of a found clock, now; `None` when it is no longer on screen.
+unsafe fn clock_left(clock: &IUIAutomationElement) -> Option<i32> {
+    let b = unsafe { clock.CurrentBoundingRectangle() }.ok()?;
+    (b.right > b.left).then_some(b.left)
+}
+
+/// The leftmost of the clock and the bell on a taskbar, and its distance in pixels from
+/// the taskbar's right edge. On Windows 11 both are buttons with the automation id
 /// `SystemTrayIcon`; one round trip fetches them with their positions.
-unsafe fn clock_gap(uia: &IUIAutomation, bar: HWND) -> Option<i32> {
+unsafe fn find_clock(uia: &IUIAutomation, bar: HWND) -> Option<(IUIAutomationElement, i32)> {
     unsafe {
         let r = rect_of(bar);
         let root = uia.ElementFromHandle(bar).ok()?;
@@ -820,12 +895,14 @@ unsafe fn clock_gap(uia: &IUIAutomation, bar: HWND) -> Option<i32> {
         let cache = uia.CreateCacheRequest().ok()?;
         cache.AddProperty(UIA_BoundingRectanglePropertyId).ok()?;
         let found = root.FindAllBuildCache(TreeScope_Descendants, &cond, &cache).ok()?;
-        let left = (0..found.Length().ok()?)
-            .filter_map(|i| found.GetElement(i).ok()?.CachedBoundingRectangle().ok())
-            .filter(|b| b.right > b.left && b.left > r.left && b.right <= r.right)
-            .map(|b| b.left)
-            .min()?;
-        Some(r.right - left)
+        let (left, clock) = (0..found.Length().ok()?)
+            .filter_map(|i| {
+                let e = found.GetElement(i).ok()?;
+                let b = e.CachedBoundingRectangle().ok()?;
+                (b.right > b.left && b.left > r.left && b.right <= r.right).then_some((b.left, e))
+            })
+            .min_by_key(|(left, _)| *left)?;
+        Some((clock, r.right - left))
     }
 }
 
@@ -1043,17 +1120,23 @@ mod tests {
             let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).unwrap();
             for bar in taskbars().iter().filter(|b| !b.main) {
                 let t = std::time::Instant::now();
-                let gap = clock_gap(&uia, bar.hwnd);
+                let found = find_clock(&uia, bar.hwnd);
+                let search = t.elapsed();
                 let r = rect_of(bar.hwnd);
+                let (clock, gap) = found.expect("clock");
+                // The watch: the same element read again, many times, to see what it costs.
+                let t = std::time::Instant::now();
+                for _ in 0..20 {
+                    assert_eq!(clock_left(&clock).map(|l| r.right - l), Some(gap));
+                }
                 println!(
-                    "{} {:?}: clock {:?} px from the right edge {} ({:?})",
+                    "{} {:?}: clock {gap} px from the right edge {} (search {search:?}, watch {:?} each)",
                     bar.device,
                     r,
-                    gap,
                     r.right,
-                    t.elapsed()
+                    t.elapsed() / 20
                 );
-                assert!(gap.is_some_and(|g| g > 20 && g < 400));
+                assert!(gap > 20 && gap < 400);
             }
         }
     }
