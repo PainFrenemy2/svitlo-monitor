@@ -135,6 +135,51 @@ pub fn house_matches(houses: &str, house: &str) -> bool {
     !h.is_empty() && houses.split(',').any(|tok| norm_house(tok) == h)
 }
 
+/// The oblenergo site finds streets by any part of their name and will not search without
+/// one. A place searched by its name alone is asked for the streets with each of these
+/// vowels: every street name has at least one, so together they list the whole place.
+pub const STREET_PARTS: [&str; 6] = ["а", "о", "и", "е", "і", "у"];
+
+/// A place with more rows than this is a town, on many queues: its search stops early and
+/// is never settled without a street.
+pub const VILLAGE_ROWS: usize = 300;
+
+/// The place's name as the site lists it: "с. Видричі" and "село Видричі" are "Видричі".
+pub fn place_name(typed: &str) -> String {
+    let t = typed.trim();
+    let lower = t.to_lowercase();
+    for prefix in ["село ", "селище ", "місто ", "смт. ", "смт ", "смт.", "с. ", "с.", "с ", "м. ", "м.", "м "]
+    {
+        if lower.starts_with(prefix) {
+            return t[prefix.len()..].trim().to_string();
+        }
+    }
+    t.to_string()
+}
+
+/// Adds the rows of one more search, each row once.
+pub fn merge_rows(rows: &mut Vec<AddrRow>, more: Vec<AddrRow>) {
+    for r in more {
+        if !rows.contains(&r) {
+            rows.push(r);
+        }
+    }
+}
+
+/// Places and streets in the order of the Ukrainian alphabet; rows of one street keep the
+/// site's order.
+pub fn sort_rows(rows: &mut [AddrRow]) {
+    rows.sort_by_cached_key(|r| (abc_key(&r.city), abc_key(&r.street)));
+}
+
+fn abc_key(s: &str) -> Vec<u32> {
+    const ABC: &str = "абвгґдеєжзиіїйклмнопрстуфхцчшщьюя";
+    s.chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| ABC.chars().position(|a| a == c).map_or(c as u32, |i| 0x11_0000 + i as u32))
+        .collect()
+}
+
 /// What the address search tells about the user's queue.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Verdict {
@@ -149,19 +194,27 @@ pub enum Verdict {
 
 /// What the rows say about the address: rows of the typed house when it is among them,
 /// else all of them. Rows that all agree settle it, whatever their streets: a village
-/// searched by its name alone is often on a single queue.
-pub fn verdict(rows: &[AddrRow], house: &str) -> Verdict {
+/// searched by its name alone is often on a single queue. Houses outside the schedules
+/// ("Не залучено", never cut off) do not stand in the way: if the user's house is one of
+/// them, the queue only warns about cuts that do not come. Without a street the house
+/// number says nothing, and a town is never settled.
+pub fn verdict(rows: &[AddrRow], street: &str, house: &str) -> Verdict {
     if rows.is_empty() {
         return Verdict::NotFound;
     }
+    let by_street = !street.trim().is_empty();
+    if !by_street && rows.len() > VILLAGE_ROWS {
+        return Verdict::Ambiguous;
+    }
+    let house = if by_street { house } else { "" };
     let by_house: Vec<&AddrRow> = rows.iter().filter(|r| house_matches(&r.houses, house)).collect();
     let pool: Vec<&AddrRow> = if by_house.is_empty() { rows.iter().collect() } else { by_house };
-    let first = pool[0].queue;
-    if pool.iter().all(|r| r.queue == first) {
-        return match first {
-            Some(q) => Verdict::Queue(q),
-            None => Verdict::NotInvolved,
-        };
+    let mut scheduled = pool.iter().filter_map(|r| r.queue);
+    let Some(first) = scheduled.next() else {
+        return Verdict::NotInvolved;
+    };
+    if scheduled.all(|q| q == first) {
+        return Verdict::Queue(first);
     }
     Verdict::Ambiguous
 }
@@ -285,17 +338,65 @@ mod tests {
             row("Шевченка", "10, 2, 4, 5, 6", None),
             row("Шевченка", "12", Some(3)),
         ];
-        assert_eq!(verdict(&rows, "26а"), Verdict::Queue(4));
-        assert_eq!(verdict(&rows, "3"), Verdict::Queue(0));
-        assert_eq!(verdict(&rows, "5"), Verdict::NotInvolved);
-        assert_eq!(verdict(&rows, ""), Verdict::Ambiguous);
-        assert_eq!(verdict(&rows, "999"), Verdict::Ambiguous);
-        assert_eq!(verdict(&[], "1"), Verdict::NotFound);
+        let s = "Шевченка";
+        assert_eq!(verdict(&rows, s, "26а"), Verdict::Queue(4));
+        assert_eq!(verdict(&rows, s, "3"), Verdict::Queue(0));
+        assert_eq!(verdict(&rows, s, "5"), Verdict::NotInvolved);
+        assert_eq!(verdict(&rows, s, ""), Verdict::Ambiguous);
+        assert_eq!(verdict(&rows, s, "999"), Verdict::Ambiguous);
+        assert_eq!(verdict(&[], s, "1"), Verdict::NotFound);
+        // Without a street a house number matches houses of every street: it is ignored.
+        assert_eq!(verdict(&rows, "", "3"), Verdict::Ambiguous);
         let same = vec![row("Заводська", "1, 2", Some(4)), row("Заводська", "22", Some(4))];
-        assert_eq!(verdict(&same, ""), Verdict::Queue(4));
+        assert_eq!(verdict(&same, "Заводська", ""), Verdict::Queue(4));
         // A village by its name alone: different streets, one queue.
         let village = vec![row("Миру", "1, 2", Some(6)), row("Садова", "3", Some(6)), row("", "5", Some(6))];
-        assert_eq!(verdict(&village, ""), Verdict::Queue(6));
+        assert_eq!(verdict(&village, "", ""), Verdict::Queue(6));
+        assert_eq!(verdict(&village, "", "3"), Verdict::Queue(6));
+        // Houses outside the schedules do not stand in the way of the street's one queue.
+        let mostly = vec![row("Центральна", "1, 2", Some(3)), row("Центральна", "59/А", None)];
+        assert_eq!(verdict(&mostly, "Центральна", ""), Verdict::Queue(3));
+        assert_eq!(verdict(&mostly, "Центральна", "59/а"), Verdict::NotInvolved);
+        assert_eq!(verdict(&mostly, "", ""), Verdict::Queue(3));
+        assert_eq!(verdict(&[row("Центральна", "59/А", None)], "", ""), Verdict::NotInvolved);
+        // A town is never settled by its name alone, even when the rows so far agree.
+        let town: Vec<AddrRow> = (0..=VILLAGE_ROWS).map(|i| row("Миру", &i.to_string(), Some(6))).collect();
+        assert_eq!(verdict(&town, "", ""), Verdict::Ambiguous);
+        assert_eq!(verdict(&town, "Миру", "7"), Verdict::Queue(6));
+    }
+
+    #[test]
+    fn place_names() {
+        assert_eq!(place_name("  Видричі "), "Видричі");
+        assert_eq!(place_name("с. Видричі"), "Видричі");
+        assert_eq!(place_name("с.Видричі"), "Видричі");
+        assert_eq!(place_name("Село Видричі"), "Видричі");
+        assert_eq!(place_name("смт Колки"), "Колки");
+        assert_eq!(place_name("м. Луцьк"), "Луцьк");
+        // Names that only start with the letters of a prefix stay whole.
+        assert_eq!(place_name("Світязь"), "Світязь");
+        assert_eq!(place_name("Мар’янівка"), "Мар’янівка");
+        assert_eq!(place_name("Смідин"), "Смідин");
+    }
+
+    #[test]
+    fn every_street_has_a_part() {
+        for street in
+            ["Миру", "Будівельників", "Енергетиків", "Лесі Українки", "Січових Стрільців", "Петлюри", "Юності"]
+        {
+            let lower = street.to_lowercase();
+            assert!(STREET_PARTS.iter().any(|p| lower.contains(p)), "{street}");
+        }
+    }
+
+    #[test]
+    fn rows_merge_once_in_abc_order() {
+        let mut rows = vec![row("Центральна", "1", Some(6)), row("Лісова", "2", Some(6))];
+        merge_rows(&mut rows, vec![row("Лісова", "2", Some(6)), row("Іванова", "3", Some(6)), row("Ясна", "4", None)]);
+        merge_rows(&mut rows, vec![row("Абрикосова", "5", Some(6)), row("Ґанкова", "6", Some(6))]);
+        sort_rows(&mut rows);
+        let streets: Vec<&str> = rows.iter().map(|r| r.street.as_str()).collect();
+        assert_eq!(streets, ["Абрикосова", "Ґанкова", "Іванова", "Лісова", "Центральна", "Ясна"]);
     }
 
     #[test]

@@ -490,7 +490,6 @@ impl App {
         let c = &self.cfg;
         if (c.addr_queue.is_none() && !c.addr_pending)
             || c.city.is_empty()
-            || c.street.is_empty()
             || self.background_lookup
             || c.address_checked == now.date.iso()
             || self.sync.last_ok.is_none()
@@ -507,7 +506,7 @@ impl App {
     fn background_lookup_done(&mut self, result: Result<Vec<AddrRow>, LookupError>) {
         self.background_lookup = false;
         let Ok(rows) = result else { return };
-        let verdict = providers::verdict(&rows, &self.cfg.house);
+        let verdict = providers::verdict(&rows, &self.cfg.street, &self.cfg.house);
         if self.cfg.addr_pending {
             // The search the site turned away went through at last.
             self.cfg.addr_pending = false;
@@ -522,7 +521,7 @@ impl App {
                     };
                     self.queue_toast(Toast {
                         title: format!("За вашою адресою — черга {}", QUEUES[q]),
-                        body: format!("{}, {}: {what}", self.cfg.city, self.cfg.street),
+                        body: format!("{}: {what}", self.cfg.address()),
                         icon: IconState::On,
                         url: None,
                     });
@@ -537,10 +536,7 @@ impl App {
         {
             self.queue_toast(Toast {
                 title: format!("Ваша черга тепер {}", QUEUES[q]),
-                body: format!(
-                    "За даними обленерго для адреси {}, {} (раніше — {})",
-                    self.cfg.city, self.cfg.street, QUEUES[old]
-                ),
+                body: format!("За даними обленерго для адреси {} (раніше — {})", self.cfg.address(), QUEUES[old]),
                 icon: IconState::On,
                 url: None,
             });

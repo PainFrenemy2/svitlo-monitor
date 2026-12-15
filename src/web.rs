@@ -24,7 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HRESULT, HSTRING, IUnknown, Interface, PCWSTR, PWSTR, implement, interface, s, w};
 
 use crate::app::{App, try_app};
-use crate::providers::volyn;
+use crate::providers::{STREET_PARTS, VILLAGE_ROWS, place_name, sort_rows, volyn};
 
 pub const CLASS: PCWSTR = w!("SvitloMonitorWeb");
 
@@ -327,26 +327,45 @@ fn js_string(s: &str) -> String {
     out
 }
 
-/// Runs after every page load. On the search form it fills in the address and sends it
-/// (twice at most); once the answer is there it returns the page. On anything else (the
-/// site's check) it returns "" and waits for the next page.
+/// Runs after every page load. On the search form it fills in the place and the street and
+/// sends them; a place alone is sent once per [`STREET_PARTS`] vowel, since the site needs a
+/// street. Each answer's table is kept in the tab's session storage; after the last search
+/// the script returns the tables and the page. On anything else (the site's check) it
+/// returns "" and waits for the next page.
 fn search_script(city: &str, street: &str) -> String {
+    let parts: Vec<String> = if street.trim().is_empty() {
+        STREET_PARTS.iter().map(|p| js_string(p)).collect()
+    } else {
+        vec![js_string(street.trim())]
+    };
     format!(
         r#"(() => {{
-  const city = {city}, street = {street}, key = "svitlo-search";
+  const city = {city}, parts = [{parts}], big = {big}, key = "svitlo-search-2";
   const field = document.getElementById("formCity") || document.querySelector("[name=formCity]");
-  const sent = Number(sessionStorage.getItem(key) || 0);
-  if (document.querySelector("table") || (field && sent >= 2)) return document.documentElement.outerHTML;
-  if (!field || !field.form) return "";
+  const table = document.querySelector("table");
+  const st = JSON.parse(sessionStorage.getItem(key) || '{{"next":0,"sent":false,"found":"","rows":0}}');
+  if (st.sent) {{
+    if (!field && !table) return "";
+    if (table) {{ st.found += table.outerHTML; st.rows += table.rows.length; }}
+    st.sent = false;
+  }}
+  if (st.next >= parts.length || st.rows > big) {{
+    sessionStorage.removeItem(key);
+    return st.found + document.documentElement.outerHTML;
+  }}
+  if (!field || !field.form) {{ sessionStorage.setItem(key, JSON.stringify(st)); return ""; }}
   field.value = city;
   const s = field.form.querySelector("[name=formStreet]");
-  if (s) s.value = street;
-  sessionStorage.setItem(key, String(sent + 1));
+  if (s) s.value = parts[st.next];
+  st.next += 1;
+  st.sent = true;
+  sessionStorage.setItem(key, JSON.stringify(st));
   if (field.form.requestSubmit) field.form.requestSubmit(); else field.form.submit();
   return "";
 }})()"#,
-        city = js_string(city.trim()),
-        street = js_string(street.trim()),
+        city = js_string(&place_name(city)),
+        parts = parts.join(", "),
+        big = VILLAGE_ROWS,
     )
 }
 
@@ -423,7 +442,10 @@ impl App {
         let rows = match s.step(step) {
             Ok(None) => return,
             Ok(Some(page)) => match volyn::parse_lookup(&page) {
-                Ok(rows) => Ok(rows),
+                Ok(mut rows) => {
+                    sort_rows(&mut rows);
+                    Ok(rows)
+                }
                 // Not the answer yet (a page in between).
                 Err(_) => return,
             },
@@ -499,11 +521,44 @@ mod tests {
     fn script_strings_are_escaped() {
         assert_eq!(js_string(r#"Лесі "Українки"\1"#), r#""Лесі \"Українки\"\\1""#);
         assert_eq!(js_string("a\nb"), "\"a\\u000ab\"");
-        assert!(search_script("Луцьк", "").contains(r#"const city = "Луцьк", street = """#));
     }
 
-    /// A stand-in for the oblenergo form on 127.0.0.1: the form page, and on POST the
-    /// result table. Returns the address and the bodies posted to it.
+    #[test]
+    fn a_place_alone_is_searched_by_every_vowel() {
+        let village = search_script("с. Видричі", " ");
+        assert!(village.contains(r#"const city = "Видричі", parts = ["а", "о", "и", "е", "і", "у"]"#), "{village}");
+        let street = search_script("Луцьк", " Шевченка ");
+        assert!(street.contains(r#"const city = "Луцьк", parts = ["Шевченка"]"#), "{street}");
+    }
+
+    /// Streets of the stand-in village, as (street, houses, queue).
+    const STREETS: [(&str, &str, &str); 4] = [
+        ("Миру", "1, 2", "4.1"),
+        ("Садова", "3, 5", "4.1"),
+        ("Будівельників", "7", "4.1"),
+        ("Лесі Українки", "9", "Не залучено"),
+    ];
+
+    fn form_value(body: &str, name: &str) -> String {
+        let raw = body.split('&').find_map(|kv| kv.strip_prefix(&format!("{name}="))).unwrap_or("");
+        let mut bytes = Vec::new();
+        let mut it = raw.bytes();
+        while let Some(b) = it.next() {
+            match b {
+                b'+' => bytes.push(b' '),
+                b'%' => {
+                    let hex: String = it.by_ref().take(2).map(char::from).collect();
+                    bytes.push(u8::from_str_radix(&hex, 16).unwrap_or(b'?'));
+                }
+                _ => bytes.push(b),
+            }
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// A stand-in for the oblenergo form on 127.0.0.1 that behaves like the real one: both
+    /// fields are required, a search without a street is ignored, and streets are found by
+    /// any part of their name. Returns the address and the bodies posted to it.
     fn fake_site() -> (String, std::sync::mpsc::Receiver<String>) {
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/cherga/", server.local_addr().unwrap());
@@ -532,15 +587,41 @@ mod tests {
                     }
                 }
                 let text = String::from_utf8_lossy(&got).to_string();
-                let form = "<form action='#move' method='post'><input id='formCity' name='formCity' required>\
-                            <input name='formStreet'><button>Знайти</button></form>";
+                let form = "<form action='#move' method='post'>\
+                            <input id='formCity' name='formCity' placeholder='Вкажіть населений пункт*' required>\
+                            <input id='formStreet' name='formStreet' placeholder='та назву вулиці*' required>\
+                            <button id='btnts' disabled>Вибрати</button></form>";
                 let page = if text.starts_with("POST") {
-                    let _ = tx.send(text.split("\r\n\r\n").nth(1).unwrap_or("").to_string());
-                    format!(
-                        "<html><body>{form}<table class='table'><tr><td>Район</td><td>Населений пункт</td>\
-                         <td>Вулиця</td><td>Будинки</td><td>Черга</td></tr><tr><td>Луцький</td><td>Боголюби</td>\
-                         <td>Миру</td><td>1, 2</td><td>4.1</td></tr></table></body></html>"
-                    )
+                    let body = text.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+                    let (city, street) = (form_value(&body, "formCity"), form_value(&body, "formStreet"));
+                    let _ = tx.send(body);
+                    if city.is_empty() || street.is_empty() {
+                        format!("<html><body>{form}</body></html>")
+                    } else {
+                        let mut found = String::new();
+                        for (name, houses, queue) in STREETS {
+                            if "Боголюби".to_lowercase().contains(&city.to_lowercase())
+                                && name.to_lowercase().contains(&street.to_lowercase())
+                            {
+                                found += &format!(
+                                    "<tr><td>Луцький</td><td>Боголюби</td><td>{name}</td><td>{houses}</td>\
+                                     <td>{queue}</td><td>Не залучено</td></tr>"
+                                );
+                            }
+                        }
+                        let table = if found.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                "<table class='table'><tr class='fw-bold'><td>Район</td><td>Нас. пункт</td>\
+                                 <td>Вулиця</td><td>Будинок</td><td>Черга у ГПВ</td><td>Черга у ГАВ</td></tr>\
+                                 {found}</table>"
+                            )
+                        };
+                        format!(
+                            "<html><body>{form}<p>Фільтр: Нас. пункт {city} + Вулиця {street}</p>{table}</body></html>"
+                        )
+                    }
                 } else if text.starts_with("GET /cherga/") {
                     format!("<html><body>{form}</body></html>")
                 } else {
@@ -562,14 +643,15 @@ mod tests {
         unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
     }
 
-    /// The whole search through the real WebView2 engine against a local stand-in of the
-    /// form: no window is shown and the oblenergo site is not touched.
-    #[test]
-    #[ignore]
-    fn fills_the_form_and_reads_the_answer() {
-        assert!(engine_dll().is_some(), "no WebView2 Runtime");
+    /// One search through the real WebView2 engine in a window that is never shown (closing
+    /// the search destroys it). Returns the rows found and the bodies the page posted.
+    unsafe fn browse(
+        url: &str,
+        posted: &std::sync::mpsc::Receiver<String>,
+        city: &str,
+        street: &str,
+    ) -> (Vec<crate::providers::AddrRow>, Vec<String>) {
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             let instance: HINSTANCE = GetModuleHandleW(None).unwrap().into();
             let class = w!("SvitloWebTest");
             let wc =
@@ -590,10 +672,9 @@ mod tests {
                 None,
             )
             .unwrap();
-            let (url, posted) = fake_site();
             let sink = Sink { to: |_, step| STEPS.with(|q| q.borrow_mut().push_back(step)), id: 0 };
             let data = std::env::temp_dir().join("svitlo-web-test");
-            let mut search = open(hwnd, &data, &url, "Боголюби", "", sink).expect("engine");
+            let mut search = open(hwnd, &data, url, city, street, sink).expect("engine");
             let t = Instant::now();
             let mut page = None;
             while page.is_none() && t.elapsed() < Duration::from_secs(60) {
@@ -611,13 +692,40 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(10));
             }
             let page = page.expect("no answer in a minute");
-            let body = posted.try_recv().expect("the form was not sent");
-            println!("posted {body:?} after {:?}", t.elapsed());
-            assert!(body.contains("formCity=%D0%91%D0%BE%D0%B3%D0%BE%D0%BB%D1%8E%D0%B1%D0%B8"), "{body}");
-            let rows = volyn::parse_lookup(&page).unwrap();
-            assert_eq!(rows.len(), 1);
-            assert_eq!((rows[0].city.as_str(), rows[0].queue), ("Боголюби", Some(6)));
+            println!("{city:?} + {street:?}: answered after {:?}", t.elapsed());
             drop(search);
+            let mut rows = volyn::parse_lookup(&page).unwrap();
+            sort_rows(&mut rows);
+            (rows, posted.try_iter().collect())
+        }
+    }
+
+    /// The whole search through the real WebView2 engine against a local stand-in of the
+    /// form: no window is shown and the oblenergo site is not touched.
+    #[test]
+    #[ignore]
+    fn fills_the_form_and_reads_the_answer() {
+        assert!(engine_dll().is_some(), "no WebView2 Runtime");
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let (url, posted) = fake_site();
+
+            // A place alone: one search per vowel, never one without a street.
+            let (rows, bodies) = browse(&url, &posted, "с. Боголюби", "");
+            assert_eq!(bodies.len(), STREET_PARTS.len(), "{bodies:?}");
+            assert!(bodies.iter().all(|b| b.starts_with("formCity=%D0%91%D0%BE%D0%B3%D0%BE%D0%BB%D1%8E%D0%B1%D0%B8&")));
+            assert!(bodies.iter().all(|b| !form_value(b, "formStreet").is_empty()), "{bodies:?}");
+            let streets: Vec<&str> = rows.iter().map(|r| r.street.as_str()).collect();
+            assert_eq!(streets, ["Будівельників", "Лесі Українки", "Миру", "Садова"]);
+            assert_eq!(rows[1].queue, None);
+            assert_eq!(rows[0].queue, crate::schedule::queue_index("4.1"));
+
+            // With a street: one search.
+            let (rows, bodies) = browse(&url, &posted, "Боголюби", "Миру");
+            assert_eq!(bodies.len(), 1, "{bodies:?}");
+            assert_eq!(form_value(&bodies[0], "formStreet"), "Миру");
+            assert_eq!(rows.len(), 1);
+            assert_eq!((rows[0].street.as_str(), rows[0].houses.as_str()), ("Миру", "1, 2"));
         }
     }
 }

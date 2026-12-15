@@ -244,6 +244,11 @@ impl Config {
         )
     }
 
+    /// The searched address for messages: "Видричі" or "Луцьк, Шевченка".
+    pub fn address(&self) -> String {
+        [self.city.trim(), self.street.trim()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ")
+    }
+
     /// A queue was found for the saved address. The address's previous queue is replaced
     /// (the operator moved the street); otherwise the queue joins the watched ones.
     /// Returns what happened, for the message next to the search.

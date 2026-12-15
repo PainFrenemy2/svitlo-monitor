@@ -363,14 +363,34 @@ impl ResultList<'_> {
 }
 
 fn result_list<'a>(lookup: &'a Lookup, street: &str) -> Option<ResultList<'a>> {
-    let Lookup::Found { rows, verdict, .. } = lookup else { return None };
+    let Lookup::Found { rows, .. } = lookup else { return None };
     if rows.is_empty() {
         None
-    } else if *verdict == Verdict::Ambiguous && street.trim().is_empty() {
+    } else if street.trim().is_empty() {
+        // A place alone: its streets, gathered by queue.
         Some(ResultList::Groups(providers::by_queue(rows)))
     } else {
         Some(ResultList::Rows(rows))
     }
+}
+
+/// A group's line: one house is named with its number; otherwise as many streets as fit,
+/// then how many more.
+fn group_text(ui: &Ui<Hit>, g: &QueueGroup, lookup: &Lookup, width: f32) -> String {
+    if let (1, Lookup::Found { rows, .. }) = (g.rows, lookup)
+        && let Some(row) = rows.get(g.first)
+        && !row.houses.is_empty()
+    {
+        return format!("{}, буд. {}", g.places[0], row.houses);
+    }
+    let line = |k: usize| {
+        let shown = g.places[..k].join(", ");
+        match g.places.len() - k {
+            0 => shown,
+            more => format!("{shown} та ще {more}"),
+        }
+    };
+    (1..=g.places.len()).rev().map(line).find(|t| ui.measure(t, SMALL).0 <= width).unwrap_or_else(|| line(1))
 }
 
 /// The queue badge at the end of a result line.
@@ -409,9 +429,7 @@ fn lookup_results(ui: &mut Ui<Hit>, m: &Model) {
             } else if ui.is_hover(Hit::Result(g.first)) {
                 ui.round(r, 6.0, p.hover);
             }
-            let shown = g.places.iter().take(3).map(String::as_str).collect::<Vec<_>>().join(", ");
-            let more = g.places.len().saturating_sub(3);
-            let text = if more > 0 { format!("{shown} та ще {more}") } else { shown };
+            let text = group_text(ui, g, m.lookup, r.w - 72.0);
             ui.text(&text, Rect::new(r.x + 8.0, r.y, r.w - 72.0, r.h), SMALL, p.text, Align::Start);
             queue_badge(ui, r, g.queue, selected);
         }
@@ -815,7 +833,7 @@ impl App {
         self.cfg.save();
         let state = match result {
             Ok(rows) => {
-                let v = verdict(&rows, &self.cfg.house);
+                let v = verdict(&rows, &self.cfg.street, &self.cfg.house);
                 let outcome = match v {
                     Verdict::Queue(q) => Some(self.apply_address_queue(q)),
                     _ => None,

@@ -174,6 +174,8 @@ enum Search {
     Street,
     /// A village by its name alone, on two queues.
     Village,
+    /// A village by its name alone, on one queue but for a house outside the schedules.
+    VillageOne,
     /// The site turned the app away.
     Blocked,
 }
@@ -189,9 +191,12 @@ fn settings_shot(
 ) -> Result<(), String> {
     let p = if dark { &DARK } else { &LIGHT };
     let plan = sample_plan();
-    let village = search == Search::Village;
-    let (city, street, house) =
-        if village { ("Боголюби", "", "") } else { ("Луцьк", "Шевченка", "26а") };
+    let village = matches!(search, Search::Village | Search::VillageOne);
+    let (city, street, house) = match search {
+        Search::Village => ("Боголюби", "", ""),
+        Search::VillageOne => ("Видричі", "", ""),
+        _ => ("Луцьк", "Шевченка", "26а"),
+    };
     let cfg = Config {
         queues: queues.to_vec(),
         city: city.into(),
@@ -205,7 +210,15 @@ fn settings_shot(
         houses: houses.into(),
         queue: q,
     };
-    let rows = if village {
+    let rows = if search == Search::VillageOne {
+        let streets = ["9-го Березня", "Жовтневої Революції", "Лесі Українки", "Лісова", "Миру", "Молодіжна", "Нова"];
+        streets
+            .iter()
+            .map(|s| row(s, "1, 2, 3", Some(6)))
+            .chain([row("Поліська", "1-49", Some(6)), row("Травнева", "1-24", Some(6))])
+            .chain([row("Центральна", "1-119", Some(6)), row("Центральна", "59/А", None)])
+            .collect()
+    } else if village {
         ["Миру", "Садова", "Лісова", "Шкільна", "Польова", "Нова", "Зарічна"]
             .iter()
             .map(|s| row(s, "1, 2, 3", Some(6)))
@@ -226,6 +239,10 @@ fn settings_shot(
     let lookup = match search {
         Search::Blocked => Lookup::Blocked,
         Search::Village => Lookup::Found { rows, verdict: Verdict::Ambiguous, outcome: None },
+        Search::VillageOne => {
+            let verdict = crate::providers::verdict(&rows, "", "");
+            Lookup::Found { rows, verdict, outcome: Some(crate::config::AddrOutcome::Selected) }
+        }
         Search::Street => Lookup::Found { rows, verdict: Verdict::Queue(4), outcome: Some(outcome) },
     };
     let m = settings::Model {
@@ -368,6 +385,7 @@ pub fn run(dir: &Path) -> Result<(), String> {
     settings_shot(&g, dir, "settings-multi", true, &[4, 9], None, Search::Street)?;
     settings_shot(&g, dir, "settings-update", true, &[4], Some(("1.3.0", true)), Search::Blocked)?;
     settings_shot(&g, dir, "settings-village", true, &[], None, Search::Village)?;
+    settings_shot(&g, dir, "settings-village-one", true, &[6], None, Search::VillageOne)?;
     use crate::setup::{self, Mode, Stage};
     let failed = Stage::Failed("файл зайнятий іншою програмою".into());
     let setups: [(&str, bool, Mode, Option<&str>, &Stage); 6] = [

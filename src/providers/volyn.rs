@@ -5,7 +5,9 @@
 //! table image is updated the moment the operator changes the schedule, unlike the text
 //! search on the website which refreshes hourly, so the image is the source of truth.
 
-use super::{AddrRow, Fetched, LookupError, Provider, html_text};
+use super::{
+    AddrRow, Fetched, LookupError, Provider, STREET_PARTS, VILLAGE_ROWS, html_text, merge_rows, place_name, sort_rows,
+};
 use crate::grid;
 use crate::json::Json;
 use crate::kyiv::{Date, Now};
@@ -130,23 +132,45 @@ impl Provider for Volyn {
         Ok(Fetched { days: days.into_iter().map(|(d, _)| d).collect(), published, notice })
     }
 
+    /// One search with the street, or, for a place alone, one per [`STREET_PARTS`] vowel.
     fn lookup(&self, http: &Http, city: &str, street: &str) -> Result<Vec<AddrRow>, LookupError> {
-        let body = format!("formCity={}&formStreet={}", form_encode(city.trim()), form_encode(street.trim()));
-        let headers = format!(
-            "Content-Type: application/x-www-form-urlencoded\r\nAccept: text/html,application/xhtml+xml\r\n\
-             Accept-Language: uk-UA,uk;q=0.9\r\nOrigin: https://energy.volyn.ua\r\nReferer: {LOOKUP}\r\n"
-        );
-        let r = http.request("POST", LOOKUP, &headers, Some(body.as_bytes())).map_err(LookupError::Other)?;
-        let html = String::from_utf8_lossy(&r.body);
-        let challenged = r.headers.to_ascii_lowercase().contains("cf-mitigated") || html.contains("Just a moment");
-        if challenged || r.status == 403 || r.status == 429 || r.status == 503 {
-            return Err(LookupError::Blocked);
+        let city = place_name(city);
+        if !street.trim().is_empty() {
+            return search(http, &city, street.trim());
         }
-        if r.status != 200 {
-            return Err(LookupError::Other(format!("сайт відповів {}", r.status)));
+        let mut rows = Vec::new();
+        for (i, part) in STREET_PARTS.iter().enumerate() {
+            if i > 0 {
+                // Gently: these searches go one after another to a small site.
+                std::thread::sleep(std::time::Duration::from_millis(400));
+            }
+            merge_rows(&mut rows, search(http, &city, part)?);
+            if rows.len() > VILLAGE_ROWS {
+                break;
+            }
         }
-        parse_lookup(&html).map_err(LookupError::Other)
+        sort_rows(&mut rows);
+        Ok(rows)
     }
+}
+
+/// The site's form, sent as a browser sends it. The site ignores a search without a street.
+fn search(http: &Http, city: &str, street: &str) -> Result<Vec<AddrRow>, LookupError> {
+    let body = format!("formCity={}&formStreet={}", form_encode(city), form_encode(street));
+    let headers = format!(
+        "Content-Type: application/x-www-form-urlencoded\r\nAccept: text/html,application/xhtml+xml\r\n\
+         Accept-Language: uk-UA,uk;q=0.9\r\nOrigin: https://energy.volyn.ua\r\nReferer: {LOOKUP}\r\n"
+    );
+    let r = http.request("POST", LOOKUP, &headers, Some(body.as_bytes())).map_err(LookupError::Other)?;
+    let html = String::from_utf8_lossy(&r.body);
+    let challenged = r.headers.to_ascii_lowercase().contains("cf-mitigated") || html.contains("Just a moment");
+    if challenged || r.status == 403 || r.status == 429 || r.status == 503 {
+        return Err(LookupError::Blocked);
+    }
+    if r.status != 200 {
+        return Err(LookupError::Other(format!("сайт відповів {}", r.status)));
+    }
+    parse_lookup(&html).map_err(LookupError::Other)
 }
 
 fn parse_stamp(s: &str) -> Option<(Date, u32)> {
@@ -209,18 +233,25 @@ pub fn table_to_masks(t: &grid::Table) -> Result<Vec<u64>, String> {
     Ok(masks)
 }
 
-/// Parses the result table of the official "find your queue" form.
+/// Parses the result tables of the official "find your queue" form: one table per search,
+/// several when a browser window gathered the searches of a place.
 pub fn parse_lookup(html: &str) -> Result<Vec<AddrRow>, String> {
-    let Some(t0) = html.find("<table") else {
-        return if html.contains("Фільтр") || html.contains("formCity") {
-            Ok(Vec::new())
-        } else {
-            Err("неочікувана відповідь сайту".into())
-        };
-    };
-    let t1 = html[t0..].find("</table>").map_or(html.len(), |i| t0 + i);
+    if !html.contains("<table") && !html.contains("Фільтр") && !html.contains("formCity") {
+        return Err("неочікувана відповідь сайту".into());
+    }
     let mut rows = Vec::new();
-    for tr in html[t0..t1].split("<tr").skip(1) {
+    let mut rest = html;
+    while let Some(t0) = rest.find("<table") {
+        let t1 = rest[t0..].find("</table>").map_or(rest.len(), |i| t0 + i);
+        parse_table(&rest[t0..t1], &mut rows);
+        rest = &rest[t1..];
+    }
+    Ok(rows)
+}
+
+/// Rows of one table: Район | Нас. пункт | Вулиця | Будинок | Черга у ГПВ | Черга у ГАВ.
+fn parse_table(table: &str, rows: &mut Vec<AddrRow>) {
+    for tr in table.split("<tr").skip(1) {
         let cells: Vec<String> = tr
             .split("<td")
             .skip(1)
@@ -242,7 +273,6 @@ pub fn parse_lookup(html: &str) -> Result<Vec<AddrRow>, String> {
             rows.push(row);
         }
     }
-    Ok(rows)
 }
 
 #[cfg(test)]
@@ -348,5 +378,44 @@ mod tests {
         assert_eq!(rows[2].queue, None);
         assert_eq!(parse_lookup("<form><input name='formCity'></form>").unwrap(), vec![]);
         assert!(parse_lookup("<html>Just a moment...</html>").is_err());
+    }
+
+    /// A village searched by its name: the site's answer for the streets with "а" in Видричі.
+    #[test]
+    fn parses_a_village() {
+        let html = include_str!("../../tests/fixtures/lookup-vydrychi-a.html");
+        let rows = parse_lookup(html).unwrap();
+        let q41 = queue_index("4.1");
+        assert_eq!(rows.len(), 4);
+        assert!(rows.iter().all(|r| r.city == "Видричі"));
+        assert_eq!(rows.iter().filter(|r| r.queue == q41).count(), 3);
+        assert_eq!((rows[3].houses.as_str(), rows[3].queue), ("59/А", None));
+        // 4.1, and one house outside the schedules: the village is on 4.1.
+        assert_eq!(super::super::verdict(&rows, "", ""), super::super::Verdict::Queue(q41.unwrap()));
+        assert_eq!(super::super::by_queue(&rows)[0].queue, q41);
+        // A browser window gathers one table per vowel: rows found twice count once.
+        let twice = format!("{html}{html}");
+        assert_eq!(parse_lookup(&twice).unwrap(), rows);
+    }
+
+    /// A village by its name alone on the real site: six searches, one per vowel. Run by hand
+    /// (`cargo test -- --ignored live_village`) and rarely: it asks the oblenergo site.
+    #[test]
+    #[ignore]
+    fn live_village_lookup() {
+        let http = Http::new().unwrap();
+        let t = std::time::Instant::now();
+        match Volyn::default().lookup(&http, "с. Видричі", "") {
+            Ok(rows) => {
+                let streets: std::collections::BTreeSet<&str> = rows.iter().map(|r| r.street.as_str()).collect();
+                println!("{} rows, streets {streets:?} in {:?}", rows.len(), t.elapsed());
+                for g in super::super::by_queue(&rows) {
+                    println!("  {:?}: {} rows, {:?}", g.queue.map(|q| QUEUES[q]), g.rows, g.places);
+                }
+                assert!(rows.len() >= 21 && rows.iter().all(|r| r.city == "Видричі"));
+            }
+            Err(LookupError::Blocked) => println!("the site asked for a browser check"),
+            Err(LookupError::Other(e)) => panic!("{e}"),
+        }
     }
 }

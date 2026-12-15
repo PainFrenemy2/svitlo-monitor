@@ -153,14 +153,22 @@ fn muted(detail: &str) -> Line {
     Line { queue: None, tone: Tone::Muted, title: "Світло".into(), detail: detail.into(), short: detail.into() }
 }
 
-/// What the label shows for the watched queues.
+/// What the label shows for the watched queues: only those with an outage now or ahead.
+/// With no outage anywhere it shows nothing and the label hides.
 pub fn content(plan: &Plan, queues: &[usize], now: &Now, warn_min: u32, loading: bool) -> Content {
     let lines = if queues.is_empty() {
         vec![muted("оберіть свою чергу")]
     } else if plan.days.is_empty() {
         vec![muted(if loading { "завантаження графіка…" } else { "немає даних" })]
     } else {
-        queues.iter().map(|&q| describe(plan, q, now, warn_min)).collect()
+        queues
+            .iter()
+            .filter(|&&q| {
+                let st = status(plan, q, now);
+                !(st.power == Power::On && st.next_off.is_none())
+            })
+            .map(|&q| describe(plan, q, now, warn_min))
+            .collect()
     };
     let mut c = Content { lines, more: 0 };
     if c.lines.len() > MAX_LINES {
@@ -652,6 +660,15 @@ impl Label {
     /// Redraws if anything visible changed and keeps the label next to the tray or clock.
     pub fn refresh(&mut self, g: &Gfx) {
         let Some(content) = self.content.clone() else { return };
+        if content.lines.is_empty() {
+            // Nothing to say: no outage now or ahead.
+            if self.placed.take().is_some() {
+                unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                }
+            }
+            return;
+        }
         let tr = rect_of(self.taskbar);
         let (tw, th) = (tr.right - tr.left, tr.bottom - tr.top);
         let edge = match self.anchor {
@@ -1088,10 +1105,30 @@ mod tests {
         assert_eq!((l.title.as_str(), l.detail.as_str()), ("Світло є", "вимкнень у графіку немає"));
     }
 
+    /// The label speaks only of outages: queues without one now or ahead are left out, and
+    /// with none at all it says nothing (and hides).
+    #[test]
+    fn says_nothing_without_outages() {
+        let d = Date::new(2026, 12, 14);
+        let p = plan(d);
+        let now = Now::at(d, 16, 48);
+        let queues = |c: &Content| c.lines.iter().map(|l| l.queue).collect::<Vec<_>>();
+        assert_eq!(queues(&content(&p, &[0, 4], &now, 30, false)), [Some(4)]);
+        assert!(content(&p, &[0], &now, 30, false).lines.is_empty());
+        // After tomorrow's last outage nothing is ahead for 3.1 either.
+        assert!(content(&p, &[4], &Now::at(d.add_days(1), 12, 30), 30, false).lines.is_empty());
+        // Not knowing is not "no outages": those hints stay.
+        assert_eq!(content(&p, &[], &now, 30, false).lines[0].detail, "оберіть свою чергу");
+        assert_eq!(content(&Plan::default(), &[4], &now, 30, false).lines[0].detail, "немає даних");
+    }
+
     #[test]
     fn counts_what_does_not_fit() {
         let d = Date::new(2026, 12, 14);
-        let c = content(&plan(d), &[4, 0, 1, 2, 3, 5], &Now::at(d, 12, 0), 30, false);
+        // Every queue is cut off in the evening.
+        let evening = (37..=43).fold(0u64, |m, s| m | 1 << s);
+        let all = Plan { days: vec![DayPlan { date: d, off: vec![evening; 12] }], ..Default::default() };
+        let c = content(&all, &[4, 0, 1, 2, 3, 5], &Now::at(d, 12, 0), 30, false);
         assert_eq!((c.lines.len(), c.more), (3, 3));
         assert_eq!(more_text(3), "ще 3 черги");
         assert_eq!(more_text(5), "ще 5 черг");
