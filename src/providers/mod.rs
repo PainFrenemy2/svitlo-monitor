@@ -2,6 +2,7 @@
 //!
 //! Adding a region = implementing [`Provider`] and flipping `supported` in [`REGIONS`].
 
+pub mod lviv;
 pub mod volyn;
 
 use crate::kyiv::Now;
@@ -38,7 +39,7 @@ pub const REGIONS: &[Region] = &[
     r("ivano-frankivsk", "Івано-Франківська область", "Прикарпаття", "Прикарпаттяобленерго", false),
     r("kyiv-oblast", "Київська область", "Київщина", "ДТЕК Київські регіональні ЕМ", false),
     r("kirovohrad", "Кіровоградська область", "Кіровоградщина", "Кіровоградобленерго", false),
-    r("lviv", "Львівська область", "Львівщина", "Львівобленерго", false),
+    r("lviv", "Львівська область", "Львівщина", "Львівобленерго", true),
     r("mykolaiv", "Миколаївська область", "Миколаївщина", "Миколаївобленерго", false),
     r("odesa", "Одеська область", "Одещина", "ДТЕК Одеські ЕМ", false),
     r("poltava", "Полтавська область", "Полтавщина", "Полтаваобленерго", false),
@@ -88,6 +89,7 @@ pub trait Provider: Send {
 pub fn make(region_id: &str) -> Option<Box<dyn Provider>> {
     match region_id {
         "volyn" => Some(Box::new(volyn::Volyn::default())),
+        "lviv" => Some(Box::new(lviv::Lviv::default())),
         _ => None,
     }
 }
@@ -96,6 +98,7 @@ pub fn make(region_id: &str) -> Option<Box<dyn Provider>> {
 pub fn site_url(region_id: &str) -> &'static str {
     match region_id {
         "volyn" => volyn::SITE,
+        "lviv" => lviv::SITE,
         _ => "https://www.ukrenergo.energy/",
     }
 }
@@ -104,6 +107,7 @@ pub fn site_url(region_id: &str) -> &'static str {
 pub fn lookup_url(region_id: &str) -> &'static str {
     match region_id {
         "volyn" => volyn::LOOKUP,
+        "lviv" => lviv::SITE,
         _ => site_url(region_id),
     }
 }

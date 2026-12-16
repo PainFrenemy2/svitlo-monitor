@@ -409,6 +409,10 @@ impl App {
     /// in a browser window over `owner`, on the official page. `false` when it cannot.
     pub fn web_search(&mut self, id: u32, owner: HWND) -> bool {
         drop(self.web.take());
+        // The browser search fills in the Volyn site's form; other regions have none.
+        if self.cfg.region != "volyn" {
+            return false;
+        }
         let Some(hwnd) = window(owner, self.instance) else { return false };
         let to = |id, step| {
             if let Some(app) = try_app() {

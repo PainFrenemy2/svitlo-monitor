@@ -36,6 +36,14 @@ const WM_EDIT_TAB: u32 = WM_APP + 21;
 const TIMER_ANIM: usize = 1;
 const EDIT_ID: usize = 100;
 const PLACEHOLDERS: [&str; 3] = ["напр. Луцьк", "необов’язково", ""];
+
+/// The hint of field `i`: the settlement field suggests the region's main city.
+fn placeholder(i: usize, region: &str) -> &'static str {
+    match (i, region) {
+        (0, "lviv") => "напр. Львів",
+        _ => PLACEHOLDERS[i.min(2)],
+    }
+}
 pub const REPO: &str = "https://github.com/PainFrenemy2/svitlo-monitor";
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -267,7 +275,8 @@ fn input_box(ui: &mut Ui<Hit>, r: Rect, i: usize, m: &Model) {
         ui.round(Rect::new(r.x + 1.0, r.b() - 2.5, r.w - 2.0, 2.0), 1.0, p.accent);
     }
     if let Some(fields) = m.fields {
-        let (text, color) = if fields[i].is_empty() { (PLACEHOLDERS[i], p.text3) } else { (fields[i], p.text) };
+        let (text, color) =
+            if fields[i].is_empty() { (placeholder(i, &m.cfg.region), p.text3) } else { (fields[i], p.text) };
         ui.text(text, Rect::new(r.x + 11.0, r.y, r.w - 18.0, r.h), BODY, color, Align::Start);
     }
 }
@@ -1248,7 +1257,7 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 if GetWindowTextLengthW(hwnd) == 0
                     && let Some(app) = try_app()
                 {
-                    draw_placeholder(hwnd, PLACEHOLDERS[id.min(2)], COLORREF(app.pal.text3.colorref()));
+                    draw_placeholder(hwnd, placeholder(id, &app.cfg.region), COLORREF(app.pal.text3.colorref()));
                 }
                 return r;
             }
@@ -1285,7 +1294,7 @@ mod tests {
                 None,
             )
             .unwrap();
-            for hint in PLACEHOLDERS.into_iter().chain([""]) {
+            for hint in PLACEHOLDERS.into_iter().chain(["напр. Львів", ""]) {
                 draw_placeholder(edit, hint, COLORREF(0));
             }
             let _ = DestroyWindow(edit);
