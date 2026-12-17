@@ -19,6 +19,7 @@ mod setup;
 mod snapshot;
 mod sys;
 mod theme;
+mod title;
 mod tray;
 mod ui;
 mod update;

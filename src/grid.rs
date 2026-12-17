@@ -7,12 +7,16 @@
 //! so they never make tall uniform bands). The light/dark split of cell colours is computed
 //! from the image itself, so a palette tweak on the website does not break recognition.
 
+use crate::kyiv::Date;
+use crate::title::Corner;
 use std::io::Cursor;
 
 /// Data rows of the table, top to bottom; `true` = dark cell (no power).
 #[derive(Debug)]
 pub struct Table {
     pub rows: Vec<Vec<bool>>,
+    /// The day named in the title of the image, if it could be read.
+    pub date: Option<Date>,
 }
 
 struct RowSig {
@@ -34,7 +38,9 @@ struct Band {
 
 pub fn recognize(png: &[u8]) -> Result<Table, String> {
     let mut sigs = Vec::new();
+    let mut corner: Option<Corner> = None;
     decode_rows(png, |y, rgb| {
+        corner.get_or_insert_with(|| Corner::new(rgb.len() / 3)).push(rgb);
         if let Some(s) = analyze_row(y, rgb) {
             sigs.push(s);
         }
@@ -83,7 +89,8 @@ pub fn recognize(png: &[u8]) -> Result<Table, String> {
     if rows.is_empty() {
         return Err("рядки таблиці не знайдено".into());
     }
-    Ok(Table { rows: rows.iter().map(|b| b.pattern.clone()).collect() })
+    let date = corner.and_then(|c| c.date());
+    Ok(Table { rows: rows.iter().map(|b| b.pattern.clone()).collect(), date })
 }
 
 /// Two-means split of cell luminances. With a single cluster (a day without outages, or
@@ -216,7 +223,7 @@ fn analyze_row(y: u32, rgb: &[u8]) -> Option<RowSig> {
 }
 
 /// Decodes a PNG and calls `f(y, rgb_row)` for every row, compositing alpha over white.
-fn decode_rows(png: &[u8], mut f: impl FnMut(u32, &[u8])) -> Result<(), String> {
+pub fn decode_rows(png: &[u8], mut f: impl FnMut(u32, &[u8])) -> Result<(), String> {
     let mut dec = png::Decoder::new(Cursor::new(png));
     dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = dec.read_info().map_err(|e| format!("PNG: {e}"))?;
@@ -282,6 +289,7 @@ mod tests {
         let t = recognize(include_bytes!("../tests/fixtures/gpv-2026-12-14.png")).unwrap();
         assert_eq!(t.rows.len(), 24);
         assert!(t.rows.iter().all(|r| r.len() == 24));
+        assert_eq!(t.date, Some(Date::new(2026, 12, 14)));
     }
 
     #[test]

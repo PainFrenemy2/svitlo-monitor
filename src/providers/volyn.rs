@@ -25,10 +25,17 @@ const CACHE_WINDOW: i64 = 20;
 #[derive(Default)]
 pub struct Volyn {
     /// Recognised images by path; images are immutable, the path changes on update.
-    images: Vec<(String, Vec<u64>)>,
-    /// The day each image was first attributed to. If the operator later moves
-    /// yesterday's "tomorrow" image into the "today" slot, it keeps its day.
+    images: Vec<(String, Image)>,
+    /// The day each image without a readable title was first attributed to. If the operator
+    /// later moves yesterday's "tomorrow" image into the "today" slot, it keeps its day.
     days_of: Vec<(String, Date)>,
+}
+
+#[derive(Clone)]
+struct Image {
+    masks: Vec<u64>,
+    /// The day its title names ("ГПВ на 17.12.2026").
+    date: Option<Date>,
 }
 
 /// Generation time encoded in the image name: PHP `uniqid()` = 8 hex digits of Unix
@@ -50,7 +57,7 @@ struct Opt {
 }
 
 impl Volyn {
-    fn image(&mut self, http: &Http, path: &str) -> Result<Vec<u64>, String> {
+    fn image(&mut self, http: &Http, path: &str) -> Result<Image, String> {
         if let Some((_, m)) = self.images.iter().find(|(p, _)| p == path) {
             return Ok(m.clone());
         }
@@ -62,12 +69,30 @@ impl Volyn {
             return Err(format!("сервер графіків відповів {}", r.status));
         }
         let table = grid::recognize(&r.body).map_err(|e| format!("не вдалося прочитати таблицю: {e}"))?;
-        let masks = table_to_masks(&table)?;
+        let image = Image { masks: table_to_masks(&table)?, date: table.date };
         if self.images.len() >= 6 {
             self.images.remove(0);
         }
-        self.images.push((path.to_string(), masks.clone()));
-        Ok(masks)
+        self.images.push((path.to_string(), image.clone()));
+        Ok(image)
+    }
+
+    /// The day an image is for. Its title decides: in the evening the operator may put
+    /// tomorrow's table into the "today" slot. Without a credible title the slot does,
+    /// counted from the day the image was made.
+    fn day_of(&mut self, path: &str, today: bool, made: Date, title: Option<Date>) -> Date {
+        if let Some(d) = title.filter(|d| (-1..=7).contains(&(d.days() - made.days()))) {
+            return d;
+        }
+        if let Some(&(_, d)) = self.days_of.iter().find(|(p, _)| p == path) {
+            return d;
+        }
+        let d = if today { made } else { made.add_days(1) };
+        if self.days_of.len() >= 8 {
+            self.days_of.remove(0);
+        }
+        self.days_of.push((path.to_string(), d));
+        d
     }
 }
 
@@ -100,18 +125,9 @@ impl Provider for Volyn {
                         .map(|t| (t.date, t.minute()))
                         .or(o.stamp)
                         .unwrap_or((now.date, now.minute()));
-                    let date = match self.days_of.iter().find(|(p, _)| *p == o.value) {
-                        Some(&(_, d)) => d,
-                        None => {
-                            let d = if key.ends_with("today") { made.0 } else { made.0.add_days(1) };
-                            if self.days_of.len() >= 8 {
-                                self.days_of.remove(0);
-                            }
-                            self.days_of.push((o.value.clone(), d));
-                            d
-                        }
-                    };
-                    let masks = self.image(http, &o.value)?;
+                    let image = self.image(http, &o.value)?;
+                    let date = self.day_of(&o.value, key.ends_with("today"), made.0, image.date);
+                    let masks = image.masks;
                     published = published.max(Some(made));
                     match days.iter().position(|(d, _)| d.date == date) {
                         Some(i) if days[i].1 < made => days[i] = (DayPlan { date, off: masks }, made),
@@ -329,6 +345,22 @@ mod tests {
         for (q, (got, want)) in m.iter().zip(expected).enumerate() {
             assert_eq!(*got, want, "queue {}", QUEUES[q]);
         }
+    }
+
+    /// 2026-12-16 20:19 the operator put the table for the 17th into the "today" slot.
+    #[test]
+    fn title_beats_the_slot() {
+        let t = grid::recognize(include_bytes!("../../tests/fixtures/gpv-2026-12-17.png")).unwrap();
+        let (made, day) = (Date::new(2026, 12, 16), Date::new(2026, 12, 17));
+        assert_eq!(t.date, Some(day));
+        assert_eq!(table_to_masks(&t).unwrap()[6], bits(&[(26, 32), (40, 47)])); // 4.1
+        let mut v = Volyn::default();
+        assert_eq!(v.day_of("a", true, made, t.date), day);
+        // No title, or an incredible one: the slot.
+        assert_eq!(v.day_of("b", true, made, None), made);
+        assert_eq!(v.day_of("c", false, made, Some(Date::new(2062, 1, 1))), day);
+        // Moved from "tomorrow" to "today" later: the day stays.
+        assert_eq!(v.day_of("c", true, made, None), day);
     }
 
     #[test]
