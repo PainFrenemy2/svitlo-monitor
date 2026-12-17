@@ -1,6 +1,6 @@
 [package]
 name = "svitlo"
-version = "1.4.1"
+version = "1.4.2"
 edition = "2024"
 description = "Світло — монітор графіків відключень електроенергії в треї Windows"
 license = "MIT"

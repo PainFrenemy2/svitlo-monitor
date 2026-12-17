@@ -117,8 +117,13 @@ fn kyiv_zone() -> Option<&'static DYNAMIC_TIME_ZONE_INFORMATION> {
             if EnumDynamicTimeZoneInformation(i, &mut tz) != 0 {
                 break;
             }
-            let key = String::from_utf16_lossy(&tz.TimeZoneKeyName);
-            if key.trim_end_matches('\0') == "FLE Standard Time" {
+            // Windows leaves garbage after the terminator: only the part before it counts.
+            if tz
+                .TimeZoneKeyName
+                .split(|&c| c == 0)
+                .next()
+                .is_some_and(|k| k.iter().copied().eq("FLE Standard Time".encode_utf16()))
+            {
                 return Some(tz);
             }
         }
