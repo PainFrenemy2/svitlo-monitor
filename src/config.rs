@@ -1,26 +1,17 @@
-//! User settings (`%APPDATA%\SvitloMonitor\settings.ini`) and the last known schedule
-//! (`%LOCALAPPDATA%\SvitloMonitor\plan.txt`, shown instantly at start-up before the first sync).
-
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use crate::kyiv::Date;
 use crate::schedule::{DayPlan, Plan, QUEUES, queue_index};
 
-/// Queues that can be watched at once: each gets a row in the panel and a line on the
-/// taskbar, and more would not fit on a laptop screen.
 pub const MAX_QUEUES: usize = 6;
 
-/// Where the state is written on the taskbar.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub enum LabelOn {
     Off,
-    /// The main taskbar, next to the tray.
     #[default]
     Main,
-    /// The taskbar of one monitor, by GDI device name (`\\.\DISPLAY2`).
     Monitor(String),
-    /// Every taskbar.
     All,
 }
 
@@ -28,7 +19,6 @@ impl LabelOn {
     fn parse(v: &str) -> LabelOn {
         match v {
             "0" | "off" => LabelOn::Off,
-            // 1.1 had an on/off switch.
             "" | "1" | "main" => LabelOn::Main,
             "all" => LabelOn::All,
             device => LabelOn::Monitor(device.to_string()),
@@ -48,31 +38,20 @@ impl LabelOn {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     pub region: String,
-    /// Watched queues (indexes into `QUEUES`), in queue order.
     pub queues: Vec<usize>,
     pub city: String,
     pub street: String,
     pub house: String,
-    /// The watched queue found for the saved address: re-checked daily in the background.
     pub addr_queue: Option<usize>,
-    /// The address search did not get through (the site turned programs away): it is
-    /// retried daily in the background until it does.
     pub addr_pending: bool,
-    /// Last day the address was re-checked (ISO date).
     pub address_checked: String,
-    /// Notify before an outage.
     pub warn: bool,
-    /// How many minutes before an outage to warn (also when the tray icon turns orange).
     pub warn_min: u32,
     pub notify_return: bool,
     pub notify_changes: bool,
-    /// `auto` or a GDI monitor device name such as `\\.\DISPLAY2`.
     pub monitor: String,
-    /// Which taskbars show the state in words.
     pub taskbar_label: LabelOn,
-    /// Install new versions from the GitHub releases by itself.
     pub auto_update: bool,
-    /// The newest version the user was told to download by hand (once per version).
     pub update_offered: String,
     pub tray_promoted: bool,
 }
@@ -107,14 +86,8 @@ fn base_dir(var: &str) -> PathBuf {
     std::env::var_os(var).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(".")).join("SvitloMonitor")
 }
 
-/// Where the app keeps its files. The installed copy keeps every one of them in its own
-/// folder, so the folder is all there is to it; a copy started from anywhere else (a
-/// download not installed, a build), or one installed where it cannot write (an installer
-/// run as administrator into Program Files), uses the per-user folders earlier versions used.
 pub struct Dirs {
-    /// settings.ini
     pub settings: PathBuf,
-    /// plan.txt, downloaded updates (`update`), the search window's browser profile (`web`).
     pub cache: PathBuf,
 }
 
@@ -130,12 +103,10 @@ fn settings_path() -> PathBuf {
     dirs().settings.join("settings.ini")
 }
 
-/// `%APPDATA%\SvitloMonitor`: the settings of a copy that is not installed.
 pub fn roaming_dir() -> PathBuf {
     base_dir("APPDATA")
 }
 
-/// `%LOCALAPPDATA%\SvitloMonitor`: the cache of a copy that is not installed.
 pub fn local_dir() -> PathBuf {
     base_dir("LOCALAPPDATA")
 }
@@ -144,21 +115,16 @@ fn plan_path() -> PathBuf {
     dirs().cache.join("plan.txt")
 }
 
-/// Moves `name` from `from` into `to` unless `to` has it already (it is newer then).
 pub fn adopt_file(name: &str, from: &Path, to: &Path) {
     let (old, new) = (from.join(name), to.join(name));
     if old == new || !old.exists() || new.exists() {
         return;
     }
-    // A rename fails across drives: then a copy.
     if std::fs::rename(&old, &new).is_err() && std::fs::copy(&old, &new).is_ok() {
         let _ = std::fs::remove_file(&old);
     }
 }
 
-/// The installed copy takes the settings and the cached schedule of earlier versions into
-/// its folder, and the per-user folders they used go. Runs once the copy holds the
-/// single-instance lock.
 pub fn adopt_old_files() {
     let d = dirs();
     if d.settings == roaming_dir() {
@@ -166,8 +132,6 @@ pub fn adopt_old_files() {
     }
     adopt_file("settings.ini", &roaming_dir(), &d.settings);
     adopt_file("plan.txt", &local_dir(), &d.cache);
-    // The cache folder holds nothing that cannot be fetched again; the settings folder goes
-    // only once the settings are safe in the new one.
     if local_dir().exists() {
         crate::sys::remove_tree(&local_dir());
     }
@@ -176,7 +140,6 @@ pub fn adopt_old_files() {
     }
 }
 
-/// Writes through a temporary file so a crash or power cut never leaves a torn file.
 fn write_atomic(path: &Path, data: &str) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -195,7 +158,6 @@ fn clean(v: &str) -> String {
 }
 
 impl Config {
-    /// `None` on the very first run.
     pub fn load() -> Option<Config> {
         std::fs::read_to_string(settings_path()).ok().map(|t| Config::parse(&t))
     }
@@ -221,7 +183,6 @@ impl Config {
                         }
                     }
                 }
-                // Up to 1.0: a single queue.
                 "queue" => {
                     if let Some(q) = queue_index(v)
                         && !c.queues.contains(&q)
@@ -262,7 +223,6 @@ impl Config {
         if c.addr_queue.is_some_and(|q| !c.queues.contains(&q)) {
             c.addr_queue = None;
         }
-        // Up to 1.1: an address saved without its queue means the search did not get through.
         if !saw_pending && c.addr_queue.is_none() && !c.city.is_empty() && !c.street.is_empty() {
             c.addr_pending = true;
         }
@@ -296,14 +256,10 @@ impl Config {
         )
     }
 
-    /// The searched address for messages: "Видричі" or "Луцьк, Шевченка".
     pub fn address(&self) -> String {
         [self.city.trim(), self.street.trim()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ")
     }
 
-    /// A queue was found for the saved address. The address's previous queue is replaced
-    /// (the operator moved the street); otherwise the queue joins the watched ones.
-    /// Returns what happened, for the message next to the search.
     pub fn apply_address_queue(&mut self, q: usize) -> AddrOutcome {
         let outcome = match self.addr_queue {
             Some(old) if old != q && self.queues.contains(&old) => {
@@ -333,13 +289,9 @@ impl Config {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AddrOutcome {
-    /// It is the only watched queue now.
     Selected,
-    /// Joined the queues already watched.
     Added,
-    /// Took the place of the address's previous queue.
     Replaced(usize),
-    /// Was watched already.
     Already,
 }
 
@@ -410,11 +362,9 @@ mod tests {
         let mut c = Config::default();
         assert_eq!(c.apply_address_queue(4), AddrOutcome::Selected);
         assert_eq!(c.queues, vec![4]);
-        // The operator moved the address to another queue: it takes the old one's place.
         c.queues.push(0);
         assert_eq!(c.apply_address_queue(9), AddrOutcome::Replaced(4));
         assert_eq!(c.queues, vec![0, 9]);
-        // A new address (the old link is dropped before searching) adds its queue.
         c.addr_queue = None;
         assert_eq!(c.apply_address_queue(2), AddrOutcome::Added);
         assert_eq!(c.queues, vec![0, 2, 9]);
@@ -433,7 +383,6 @@ mod tests {
 
     #[test]
     fn address_that_did_not_get_through_is_retried() {
-        // 1.1 saved the address of a blocked search, but not its queue.
         let c = Config::parse("queues=5.1\ncity=Луцьк\nstreet=Шевченка\nhouse=26\naddr_queue=\n");
         assert!(c.addr_pending);
         let c = Config::parse("queues=5.1\ncity=Луцьк\nstreet=Шевченка\naddr_queue=5.1\n");

@@ -1,10 +1,3 @@
-//! ПрАТ «Волиньобленерго» (Volyn region).
-//!
-//! The schedule ("ГПВ") is published as a table image through the API behind
-//! energy.volyn.ua: `/api/options` names the current images for today and tomorrow. The
-//! table image is updated the moment the operator changes the schedule, unlike the text
-//! search on the website which refreshes hourly, so the image is the source of truth.
-
 use super::{
     AddrRow, Fetched, LookupError, Provider, STREET_PARTS, VILLAGE_ROWS, html_text, merge_rows, place_name, sort_rows,
 };
@@ -18,28 +11,20 @@ const API: &str = "https://api-voe-poweron.inneti.net";
 pub const SITE: &str = "https://energy.volyn.ua/spozhyvacham/perervy-u-elektropostachanni/hrafik-vidkliuchen/";
 pub const LOOKUP: &str = "https://energy.volyn.ua/spozhyvacham/perervy-u-elektropostachanni/cherga/";
 
-/// Requests inside one window share a single Cloudflare cache entry, so any number of
-/// running apps cost the operator's server about one request per window.
 const CACHE_WINDOW: i64 = 20;
 
 #[derive(Default)]
 pub struct Volyn {
-    /// Recognised images by path; images are immutable, the path changes on update.
     images: Vec<(String, Image)>,
-    /// The day each image without a readable title was first attributed to. If the operator
-    /// later moves yesterday's "tomorrow" image into the "today" slot, it keeps its day.
     days_of: Vec<(String, Date)>,
 }
 
 #[derive(Clone)]
 struct Image {
     masks: Vec<u64>,
-    /// The day its title names ("ГПВ на 17.12.2026").
     date: Option<Date>,
 }
 
-/// Generation time encoded in the image name: PHP `uniqid()` = 8 hex digits of Unix
-/// seconds + 5 of microseconds, e.g. `/media/2026/12/6b2053451ea1f_GPV.png`.
 fn image_time(path: &str, now: &Now) -> Option<i64> {
     let name = path.rsplit('/').next()?;
     let id = name.split('_').next()?;
@@ -77,9 +62,6 @@ impl Volyn {
         Ok(image)
     }
 
-    /// The day an image is for. Its title decides: in the evening the operator may put
-    /// tomorrow's table into the "today" slot. Without a credible title the slot does,
-    /// counted from the day the image was made.
     fn day_of(&mut self, path: &str, today: bool, made: Date, title: Option<Date>) -> Date {
         if let Some(d) = title.filter(|d| (-1..=7).contains(&(d.days() - made.days()))) {
             return d;
@@ -116,10 +98,8 @@ impl Provider for Volyn {
             match o.key.as_str() {
                 key @ ("pw_gpv_image_today" | "pw_gpv_image_tomorrow") => {
                     if o.value.len() < 2 {
-                        continue; // nothing published for that day
+                        continue;
                     }
-                    // When the image was generated ("інформація станом на …"): from its
-                    // name, else the option date (Kyiv time), else now.
                     let made = image_time(&o.value, now)
                         .and_then(crate::kyiv::from_unix)
                         .map(|t| (t.date, t.minute()))
@@ -148,7 +128,6 @@ impl Provider for Volyn {
         Ok(Fetched { days: days.into_iter().map(|(d, _)| d).collect(), published, notice })
     }
 
-    /// One search with the street, or, for a place alone, one per [`STREET_PARTS`] vowel.
     fn lookup(&self, http: &Http, city: &str, street: &str) -> Result<Vec<AddrRow>, LookupError> {
         let city = place_name(city);
         if !street.trim().is_empty() {
@@ -157,7 +136,6 @@ impl Provider for Volyn {
         let mut rows = Vec::new();
         for (i, part) in STREET_PARTS.iter().enumerate() {
             if i > 0 {
-                // Gently: these searches go one after another to a small site.
                 std::thread::sleep(std::time::Duration::from_millis(400));
             }
             merge_rows(&mut rows, search(http, &city, part)?);
@@ -170,7 +148,6 @@ impl Provider for Volyn {
     }
 }
 
-/// The site's form, sent as a browser sends it. The site ignores a search without a street.
 fn search(http: &Http, city: &str, street: &str) -> Result<Vec<AddrRow>, LookupError> {
     let body = format!("formCity={}&formStreet={}", form_encode(city), form_encode(street));
     let headers = format!(
@@ -219,8 +196,6 @@ fn parse_options(text: &str) -> Result<Vec<Opt>, String> {
         .collect())
 }
 
-/// Maps recognised table rows to per-queue masks. The table is split into blocks (e.g.
-/// 00–12 and 12–24), each listing every queue; hourly tables are expanded to half-hours.
 pub fn table_to_masks(t: &grid::Table) -> Result<Vec<u64>, String> {
     let q = QUEUES.len();
     if t.rows.is_empty() || !t.rows.len().is_multiple_of(q) {
@@ -249,8 +224,6 @@ pub fn table_to_masks(t: &grid::Table) -> Result<Vec<u64>, String> {
     Ok(masks)
 }
 
-/// Parses the result tables of the official "find your queue" form: one table per search,
-/// several when a browser window gathered the searches of a place.
 pub fn parse_lookup(html: &str) -> Result<Vec<AddrRow>, String> {
     if !html.contains("<table") && !html.contains("Фільтр") && !html.contains("formCity") {
         return Err("неочікувана відповідь сайту".into());
@@ -265,7 +238,6 @@ pub fn parse_lookup(html: &str) -> Result<Vec<AddrRow>, String> {
     Ok(rows)
 }
 
-/// Rows of one table: Район | Нас. пункт | Вулиця | Будинок | Черга у ГПВ | Черга у ГАВ.
 fn parse_table(table: &str, rows: &mut Vec<AddrRow>) {
     for tr in table.split("<tr").skip(1) {
         let cells: Vec<String> = tr
@@ -307,18 +279,18 @@ mod tests {
     fn reads_schedule_2026_12_14() {
         let m = masks(include_bytes!("../../tests/fixtures/gpv-2026-12-14.png"));
         let expected = [
-            bits(&[(16, 22), (37, 40)]), // 1.1  08:00–11:30, 18:30–20:30
-            bits(&[(16, 22), (37, 43)]), // 1.2
-            bits(&[(16, 22), (34, 38)]), // 2.1
-            bits(&[(23, 29)]),           // 2.2  11:30–15:00
-            bits(&[(23, 29), (37, 43)]), // 3.1  11:30–15:00, 18:30–22:00
-            bits(&[(23, 29)]),           // 3.2
-            bits(&[(23, 29), (37, 43)]), // 4.1
-            bits(&[(30, 36)]),           // 4.2
-            bits(&[(18, 22), (37, 43)]), // 5.1
-            bits(&[(30, 36)]),           // 5.2
-            bits(&[(30, 36), (44, 45)]), // 6.1
-            bits(&[(30, 36), (44, 45)]), // 6.2
+            bits(&[(16, 22), (37, 40)]),
+            bits(&[(16, 22), (37, 43)]),
+            bits(&[(16, 22), (34, 38)]),
+            bits(&[(23, 29)]),
+            bits(&[(23, 29), (37, 43)]),
+            bits(&[(23, 29)]),
+            bits(&[(23, 29), (37, 43)]),
+            bits(&[(30, 36)]),
+            bits(&[(18, 22), (37, 43)]),
+            bits(&[(30, 36)]),
+            bits(&[(30, 36), (44, 45)]),
+            bits(&[(30, 36), (44, 45)]),
         ];
         for (q, (got, want)) in m.iter().zip(expected).enumerate() {
             assert_eq!(*got, want, "queue {}", QUEUES[q]);
@@ -347,19 +319,16 @@ mod tests {
         }
     }
 
-    /// 2026-12-16 20:19 the operator put the table for the 17th into the "today" slot.
     #[test]
     fn title_beats_the_slot() {
         let t = grid::recognize(include_bytes!("../../tests/fixtures/gpv-2026-12-17.png")).unwrap();
         let (made, day) = (Date::new(2026, 12, 16), Date::new(2026, 12, 17));
         assert_eq!(t.date, Some(day));
-        assert_eq!(table_to_masks(&t).unwrap()[6], bits(&[(26, 32), (40, 47)])); // 4.1
+        assert_eq!(table_to_masks(&t).unwrap()[6], bits(&[(26, 32), (40, 47)]));
         let mut v = Volyn::default();
         assert_eq!(v.day_of("a", true, made, t.date), day);
-        // No title, or an incredible one: the slot.
         assert_eq!(v.day_of("b", true, made, None), made);
         assert_eq!(v.day_of("c", false, made, Some(Date::new(2062, 1, 1))), day);
-        // Moved from "tomorrow" to "today" later: the day stays.
         assert_eq!(v.day_of("c", true, made, None), day);
     }
 
@@ -383,7 +352,6 @@ mod tests {
         assert_eq!(html_text(&o[0].value), "ГАВ 2 черги");
     }
 
-    /// Talks to the real server: `cargo test -- --ignored live_poll --nocapture`
     #[test]
     #[ignore]
     fn live_poll() {
@@ -412,7 +380,6 @@ mod tests {
         assert!(parse_lookup("<html>Just a moment...</html>").is_err());
     }
 
-    /// A village searched by its name: the site's answer for the streets with "а" in Видричі.
     #[test]
     fn parses_a_village() {
         let html = include_str!("../../tests/fixtures/lookup-vydrychi-a.html");
@@ -422,16 +389,12 @@ mod tests {
         assert!(rows.iter().all(|r| r.city == "Видричі"));
         assert_eq!(rows.iter().filter(|r| r.queue == q41).count(), 3);
         assert_eq!((rows[3].houses.as_str(), rows[3].queue), ("59/А", None));
-        // 4.1, and one house outside the schedules: the village is on 4.1.
         assert_eq!(super::super::verdict(&rows, "", ""), super::super::Verdict::Queue(q41.unwrap()));
         assert_eq!(super::super::by_queue(&rows)[0].queue, q41);
-        // A browser window gathers one table per vowel: rows found twice count once.
         let twice = format!("{html}{html}");
         assert_eq!(parse_lookup(&twice).unwrap(), rows);
     }
 
-    /// A village by its name alone on the real site: six searches, one per vowel. Run by hand
-    /// (`cargo test -- --ignored live_village`) and rarely: it asks the oblenergo site.
     #[test]
     #[ignore]
     fn live_village_lookup() {

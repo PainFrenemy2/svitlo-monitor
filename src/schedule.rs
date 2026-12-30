@@ -1,12 +1,9 @@
-//! Outage schedule model: per day, per queue, 48 half-hour slots as a bit mask.
-
 use crate::kyiv::{Date, Now};
 
 pub const SLOTS: usize = 48;
 pub const SLOT_MIN: u32 = 30;
 const ALL: u64 = (1u64 << SLOTS) - 1;
 
-/// Queue (черга.підчерга) labels in table order.
 pub const QUEUES: [&str; 12] = ["1.1", "1.2", "2.1", "2.2", "3.1", "3.2", "4.1", "4.2", "5.1", "5.2", "6.1", "6.2"];
 
 pub fn queue_index(name: &str) -> Option<usize> {
@@ -17,16 +14,13 @@ pub fn queue_index(name: &str) -> Option<usize> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DayPlan {
     pub date: Date,
-    /// One mask per queue; bit `i` set = no power during slot `i`.
     pub off: Vec<u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Plan {
     pub days: Vec<DayPlan>,
-    /// When the provider last published the schedule (Kyiv date, minute of day).
     pub published: Option<(Date, u32)>,
-    /// Free-form message from the grid operator (emergency orders etc.).
     pub notice: Option<String>,
 }
 
@@ -39,14 +33,11 @@ impl Plan {
         self.day(d).and_then(|x| x.off.get(q)).map(|m| m & ALL)
     }
 
-    /// Drops days that can no longer matter (anything before yesterday).
     pub fn prune(&mut self, today: Date) {
         let keep_from = today.add_days(-1);
         self.days.retain(|d| d.date >= keep_from);
     }
 
-    /// Takes a fresh answer from the provider. For today and later the provider is
-    /// authoritative (a withdrawn day disappears); older days are kept for context.
     pub fn merge(&self, fresh: Vec<DayPlan>, today: Date) -> Vec<DayPlan> {
         let mut days: Vec<DayPlan> = self.days.iter().filter(|d| d.date < today).cloned().collect();
         for d in fresh {
@@ -58,7 +49,6 @@ impl Plan {
     }
 }
 
-/// Outage intervals of one day as `[start, end)` minutes.
 pub fn intervals(mask: u64) -> Vec<(u32, u32)> {
     let mut out = Vec::new();
     let mut s = 0;
@@ -90,17 +80,12 @@ pub enum Power {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Status {
     pub power: Power,
-    /// Wall-clock minute (`days*1440 + min`) when the current state began, if known.
     pub since: Option<i64>,
-    /// When the current state ends; `None` if it lasts past the known data.
     pub until: Option<i64>,
-    /// Whether the schedule is known right after `until`.
     pub until_known: bool,
-    /// While powered: start of the next outage and its end (if known).
     pub next_off: Option<(i64, Option<i64>)>,
 }
 
-/// Schedule-based power state of queue `q` at `now`, looking from yesterday to tomorrow.
 pub fn status(plan: &Plan, q: usize, now: &Now) -> Status {
     let first = now.date.add_days(-1);
     let base = first.days() * 1440;
@@ -187,7 +172,6 @@ mod tests {
         assert_eq!(s.power, Power::Off);
         assert_eq!((s.since, s.until, s.until_known), (Some(base + 1110), Some(base + 1320), true));
 
-        // After the last outage of the day the next one is tomorrow at 08:30.
         let s = status(&p, 4, &Now::at(d, 23, 0));
         assert_eq!(s.power, Power::On);
         assert_eq!(s.next_off, Some((base + 1440 + 510, Some(base + 1440 + 720))));

@@ -1,6 +1,3 @@
-//! Window plumbing shared by the panel and the settings window: a software Direct2D target,
-//! DPI, mouse tracking and hit zones.
-
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
 use windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget;
@@ -52,7 +49,6 @@ impl<H: Copy + PartialEq> Surface<H> {
         ((rc.right - rc.left).max(1) as u32, (rc.bottom - rc.top).max(1) as u32)
     }
 
-    /// Handles WM_PAINT: draws with `draw` and remembers the hit zones it registered.
     pub fn paint(&mut self, g: &Gfx, p: &Palette, draw: impl FnOnce(&mut Ui<H>)) {
         unsafe {
             let mut ps = PAINTSTRUCT::default();
@@ -87,7 +83,6 @@ impl<H: Copy + PartialEq> Surface<H> {
         }
     }
 
-    /// WM_SIZE
     pub fn resized(&mut self) {
         let (w, h) = self.client_px();
         if let Some(rt) = &self.rt {
@@ -99,7 +94,6 @@ impl<H: Copy + PartialEq> Surface<H> {
         }
     }
 
-    /// WM_DPICHANGED
     pub fn set_dpi(&mut self, dpi: u32) {
         self.dpi = dpi.max(96);
         if let Some(rt) = &self.rt {
@@ -111,7 +105,6 @@ impl<H: Copy + PartialEq> Surface<H> {
         self.zones.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, h)| *h)
     }
 
-    /// WM_MOUSEMOVE; returns whether a repaint is needed.
     pub fn mouse_move(&mut self, lp: LPARAM, repaint_on_move: bool) -> bool {
         let (x, y) = lparam_xy(lp);
         let pos = (self.dip(x), self.dip(y));
@@ -135,7 +128,6 @@ impl<H: Copy + PartialEq> Surface<H> {
         changed || (repaint_on_move && moved)
     }
 
-    /// WM_MOUSELEAVE
     pub fn mouse_leave(&mut self) {
         self.tracking = false;
         self.mouse = None;
@@ -152,7 +144,6 @@ impl<H: Copy + PartialEq> Surface<H> {
         }
     }
 
-    /// Returns the clicked zone (pressed and released on the same one).
     pub fn button_up(&mut self, lp: LPARAM) -> Option<H> {
         let (x, y) = lparam_xy(lp);
         let target = self.find(self.dip(x), self.dip(y));
@@ -164,7 +155,6 @@ impl<H: Copy + PartialEq> Surface<H> {
         if pressed.is_some() && pressed == target { target } else { None }
     }
 
-    /// WM_SETCURSOR: hand over clickable things.
     pub fn set_cursor(&self) {
         unsafe {
             let id = if self.hover.is_some() { IDC_HAND } else { IDC_ARROW };

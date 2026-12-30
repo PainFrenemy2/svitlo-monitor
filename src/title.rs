@@ -1,20 +1,11 @@
-//! Reads the day a schedule image is for from its title ("ГПВ на 17.12.2026").
-//!
-//! The operator may put tomorrow's table into the "today" slot in the evening, so neither the
-//! slot nor the generation time says which day it is; the title does. The title is always set
-//! in Liberation Sans Bold, so matching its digits against small templates is enough.
-
 use crate::kyiv::Date;
 
 const TW: usize = 8;
 const TH: usize = 12;
-/// Ink above this is part of a glyph.
 const INK: u8 = 110;
-/// The worst accepted mean difference from a digit, and how much worse the next one must be.
 const MAX_DIFF: f32 = 34.0;
 const MIN_MARGIN: f32 = 5.0;
 
-/// The top left part of the image, where the title is, as luminance.
 pub struct Corner {
     w: usize,
     max_h: usize,
@@ -22,12 +13,10 @@ pub struct Corner {
 }
 
 impl Corner {
-    /// The table keeps its proportions, so the title ends within a fifth of the width.
     pub fn new(image_w: usize) -> Self {
         Self { w: image_w / 2, max_h: image_w / 5, lum: Vec::new() }
     }
 
-    /// Takes the next pixel row (RGB) of the image.
     pub fn push(&mut self, rgb: &[u8]) {
         if self.lum.len() < self.w * self.max_h {
             let lum = |p: &[u8]| ((p[0] as u32 * 299 + p[1] as u32 * 587 + p[2] as u32 * 114) / 1000) as u8;
@@ -35,7 +24,6 @@ impl Corner {
         }
     }
 
-    /// The date of the title: the first one from the top ("станом на" comes below it).
     pub fn date(&self) -> Option<Date> {
         self.dates().next()
     }
@@ -79,7 +67,6 @@ enum Glyph {
     Other,
 }
 
-/// "DD.MM.YYYY".
 fn date_of(g: &[Glyph]) -> Option<Date> {
     let mut text = String::with_capacity(10);
     for (i, g) in g.iter().enumerate() {
@@ -90,11 +77,9 @@ fn date_of(g: &[Glyph]) -> Option<Date> {
         }
     }
     let iso = format!("{}-{}-{}", &text[4..], &text[2..4], &text[..2]);
-    // Through the day number and back: rejects the likes of 31.02.
     Date::parse(&iso).filter(|d| d.iso() == iso && Date::from_days(d.days()) == *d)
 }
 
-/// `[start, end)` of every run of `true`.
 fn runs(flags: impl Iterator<Item = bool>) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut start = None;
@@ -111,7 +96,6 @@ fn runs(flags: impl Iterator<Item = bool>) -> Vec<(usize, usize)> {
     out
 }
 
-/// The glyph box scaled to the template size by area averaging.
 fn shrink(ink: impl Fn(usize, usize) -> u8, (x0, x1): (usize, usize), (y0, y1): (usize, usize)) -> [f32; TW * TH] {
     let edge = |a: usize, b: usize, i: usize, n: usize| a as f32 + (b - a) as f32 * i as f32 / n as f32;
     let mut out = [0.0; TW * TH];
@@ -147,10 +131,8 @@ fn digit(g: &[f32; TW * TH]) -> Option<u8> {
     (best.0 <= MAX_DIFF && next - best.0 >= MIN_MARGIN).then_some(best.1)
 }
 
-/// Liberation Sans Bold digits, ink 0-255.
 #[rustfmt::skip]
 const DIGITS: [[u8; TW * TH]; 10] = [
-    // 0
     [
         2, 79, 202, 248, 238, 165, 33, 0,
         64, 243, 254, 218, 232, 255, 197, 15,
@@ -165,7 +147,6 @@ const DIGITS: [[u8; TW * TH]; 10] = [
         53, 237, 254, 219, 234, 255, 184, 11,
         1, 67, 195, 246, 235, 154, 25, 0,
     ],
-    // 1
     [
         0, 14, 129, 250, 255, 103, 0, 0,
         49, 193, 253, 253, 255, 103, 0, 0,
@@ -180,7 +161,6 @@ const DIGITS: [[u8; TW * TH]; 10] = [
         147, 188, 190, 246, 255, 215, 188, 188,
         200, 255, 255, 255, 255, 255, 255, 255,
     ],
-    // 2
     [
         1, 64, 194, 244, 245, 199, 75, 2,
         49, 236, 255, 229, 227, 255, 243, 61,
@@ -195,7 +175,6 @@ const DIGITS: [[u8; TW * TH]; 10] = [
         204, 255, 248, 220, 220, 220, 220, 188,
         215, 255, 255, 255, 255, 255, 255, 219,
     ],
-    // 3
     [
         2, 67, 194, 245, 244, 196, 70, 2,
         62, 240, 254, 226, 232, 255, 240, 56,
@@ -210,7 +189,6 @@ const DIGITS: [[u8; TW * TH]; 10] = [
         102, 249, 254, 230, 230, 254, 251, 106,
         5, 90, 203, 246, 247, 208, 98, 6,
     ],
-    // 4
     [
         0, 0, 0, 30, 230, 255, 156, 0,
         0, 0, 0, 149, 255, 255, 156, 0,
@@ -225,7 +203,6 @@ const DIGITS: [[u8; TW * TH]; 10] = [
         0, 0, 0, 0, 97, 255, 156, 0,
         0, 0, 0, 0, 97, 255, 156, 0,
     ],
-    // 5
     [
         61, 255, 255, 255, 255, 255, 255, 105,
         75, 255, 240, 188, 188, 188, 188, 78,
@@ -240,7 +217,6 @@ const DIGITS: [[u8; TW * TH]; 10] = [
         71, 243, 255, 227, 225, 254, 241, 71,
         2, 74, 198, 246, 243, 193, 67, 2,
     ],
-    // 6
     [
         0, 13, 141, 228, 249, 210, 79, 2,
         5, 161, 255, 239, 220, 253, 240, 51,
@@ -255,7 +231,6 @@ const DIGITS: [[u8; TW * TH]; 10] = [
         11, 184, 255, 232, 217, 253, 243, 69,
         0, 21, 155, 233, 248, 205, 77, 2,
     ],
-    // 7
     [
         255, 255, 255, 255, 255, 255, 255, 200,
         220, 220, 220, 220, 220, 235, 255, 196,
@@ -270,7 +245,6 @@ const DIGITS: [[u8; TW * TH]; 10] = [
         0, 82, 254, 239, 37, 0, 0, 0,
         0, 102, 255, 229, 28, 0, 0, 0,
     ],
-    // 8
     [
         2, 79, 200, 245, 247, 208, 96, 5,
         65, 244, 251, 193, 188, 248, 249, 88,
@@ -285,7 +259,6 @@ const DIGITS: [[u8; TW * TH]; 10] = [
         86, 247, 249, 191, 184, 245, 251, 110,
         3, 83, 200, 245, 247, 209, 99, 6,
     ],
-    // 9
     [
         2, 68, 195, 244, 241, 180, 39, 0,
         60, 240, 254, 222, 227, 255, 212, 23,
@@ -306,7 +279,6 @@ const DIGITS: [[u8; TW * TH]; 10] = [
 mod tests {
     use super::*;
 
-    /// Lines "ГПВ на DD.MM.YYYY" drawn by a browser, the dates listed next to the picture.
     #[test]
     fn reads_every_digit() {
         let png = include_bytes!("../tests/fixtures/title-dates.png");

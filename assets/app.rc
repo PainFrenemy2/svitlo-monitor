@@ -1,9 +1,7 @@
 #pragma code_page(65001)
 
-// Application icon (also used for the settings window and notifications)
 1 ICON "app.ico"
 
-// Manifest: PerMonitorV2 DPI awareness, Common Controls v6, UTF-8, segment heap
 1 24 "app.manifest"
 
 1 VERSIONINFO

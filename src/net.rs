@@ -1,5 +1,3 @@
-//! Minimal HTTPS client on top of WinHTTP: system TLS, system proxy, gzip, keep-alive.
-
 use std::ffi::c_void;
 
 use windows::Win32::Foundation::GetLastError;
@@ -10,7 +8,6 @@ pub struct Http {
     session: *mut c_void,
 }
 
-// The session handle is only ever used from the worker thread that owns it.
 unsafe impl Send for Http {}
 
 struct Handle(*mut c_void);
@@ -72,7 +69,6 @@ impl Http {
         self.request("GET", url, headers, None)
     }
 
-    /// `headers` are CRLF-separated `Name: value` lines.
     pub fn request(&self, method: &str, url: &str, headers: &str, body: Option<&[u8]>) -> Result<Response, String> {
         let rest = url.strip_prefix("https://").ok_or("підтримується лише https")?;
         let (host, path) = match rest.find('/') {
@@ -177,7 +173,6 @@ unsafe fn raw_headers(req: *mut c_void) -> String {
     }
 }
 
-/// `application/x-www-form-urlencoded` encoding.
 pub fn form_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 3);
     for b in s.bytes() {

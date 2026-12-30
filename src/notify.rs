@@ -1,6 +1,3 @@
-//! Decides when to notify: before an outage, when it starts, when power should return,
-//! and when the operator changes the schedule. Pure logic, driven by the app's ticks.
-
 use crate::config::Config;
 use crate::fmt;
 use crate::kyiv::{Date, Now};
@@ -12,25 +9,18 @@ pub struct Toast {
     pub title: String,
     pub body: String,
     pub icon: IconState,
-    /// Opened by a click on the notification instead of the panel.
     pub url: Option<&'static str>,
 }
 
-/// Masks of the watched queues for today and tomorrow, as of the previous update.
 type Baseline = Vec<(usize, Date, Option<u64>)>;
 
 #[derive(Default)]
 pub struct Notifier {
-    /// Power state of each watched queue at the previous tick.
     last: Vec<(usize, Power)>,
-    /// Outages already warned about: (queue, start).
     warned: Vec<(usize, i64)>,
-    /// What the change notifications compare against.
     baseline: Option<Baseline>,
 }
 
-/// A transition counts only if it happened within the last few minutes, so waking the PC
-/// from sleep in the middle of an outage does not report a stale "outage started".
 const FRESH_MIN: i64 = 3;
 
 fn day_summary(q: usize, mask: u64) -> String {
@@ -47,8 +37,6 @@ fn summaries(list: &[(usize, u64)]) -> String {
 }
 
 impl Notifier {
-    /// The watched queues changed: the next schedule update only sets a new baseline.
-    /// (Warnings already shown are remembered, so they are not repeated.)
     pub fn reset(&mut self) {
         self.baseline = None;
     }
@@ -56,7 +44,6 @@ impl Notifier {
     pub fn tick(&mut self, plan: &Plan, cfg: &Config, now: &Now) -> Vec<Toast> {
         let mut out = Vec::new();
         let multi = cfg.queues.len() > 1;
-        // With several queues the title says which one, so toasts are told apart at a glance.
         let titled = |q: usize, t: &str| if multi { format!("Черга {} · {t}", QUEUES[q]) } else { t.to_string() };
         let now_min = now.abs_min();
         let mut last = Vec::with_capacity(cfg.queues.len());
@@ -133,7 +120,6 @@ impl Notifier {
         out
     }
 
-    /// Call after every schedule update; reports changes for the watched queues.
     pub fn plan_updated(&mut self, plan: &Plan, cfg: &Config, now: &Now) -> Vec<Toast> {
         let mut out = Vec::new();
         if cfg.queues.is_empty() {
@@ -214,7 +200,7 @@ mod tests {
     #[test]
     fn warns_once_then_reports_start_and_return() {
         let d = Date::new(2026, 12, 14);
-        let p = plan(d, 0b111 << 37, None); // 18:30–20:00
+        let p = plan(d, 0b111 << 37, None);
         let mut n = Notifier::default();
         assert!(n.tick(&p, &cfg(), &Now::at(d, 17, 0)).is_empty());
         let t = n.tick(&p, &cfg(), &Now::at(d, 18, 5));
@@ -235,7 +221,6 @@ mod tests {
         let p = plan(d, 0b111 << 37, None);
         let mut n = Notifier::default();
         n.tick(&p, &cfg(), &Now::at(d, 17, 0));
-        // Woke from sleep at 19:10, deep inside the outage.
         assert!(n.tick(&p, &cfg(), &Now::at(d, 19, 10)).is_empty());
     }
 
@@ -257,7 +242,6 @@ mod tests {
     #[test]
     fn several_queues_are_told_apart() {
         let d = Date::new(2026, 12, 14);
-        // Queue 3.1 (index 4) goes off at 18:30, 5.2 (index 9) at 19:00.
         let mut off = vec![0u64; 12];
         off[4] = 0b111 << 37;
         off[9] = 0b11 << 38;

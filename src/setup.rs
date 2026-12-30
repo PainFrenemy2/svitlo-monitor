@@ -1,10 +1,3 @@
-//! Installer and uninstaller, built into the app itself: the downloaded exe, started by
-//! hand from anywhere but its install folder, shows a small window and puts itself into the
-//! folder the user chooses (`%LOCALAPPDATA%\Programs\Svitlo` unless they pick another; no
-//! administrator rights), with a Start menu shortcut, an entry in "Installed apps" and the
-//! autostart the user chose. The installed copy keeps all its files in that folder. The same
-//! exe started with `--uninstall` (from "Installed apps") removes all of it.
-
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicPtr, Ordering};
 
@@ -41,11 +34,9 @@ const CLASS: PCWSTR = w!("SvitloMonitorSetup");
 const UNINSTALL_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\SvitloMonitor");
 const EXE: &str = "SvitloMonitor.exe";
 const LINK: &str = "Світло.lnk";
-/// The folder made for Світло inside a folder the user picks.
 const FOLDER: &str = "Svitlo";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Everything Світло puts into its folder: the app, its files and their temporary twins...
 const FILES: [&str; 7] = [
     EXE,
     "SvitloMonitor.exe.old",
@@ -55,12 +46,9 @@ const FILES: [&str; 7] = [
     "plan.txt",
     "plan.tmp",
 ];
-/// ... and its folders: downloaded updates and the search window's browser profile.
 const SUBDIRS: [&str; 2] = ["update", "web"];
 
 pub const W: f32 = 460.0;
-
-// ---------------------------------------------------------------- where things go
 
 fn known_folder(id: &GUID) -> Option<PathBuf> {
     unsafe {
@@ -71,13 +59,10 @@ fn known_folder(id: &GUID) -> Option<PathBuf> {
     }
 }
 
-/// `%LOCALAPPDATA%\Programs\Svitlo`: offered while nothing is installed.
 pub fn default_dir() -> Option<PathBuf> {
     known_folder(&FOLDERID_UserProgramFiles).map(|d| d.join(FOLDER))
 }
 
-/// Where Світло is installed: the folder chosen at install time, as "Installed apps" knows
-/// it, else the default one.
 pub fn install_dir() -> Option<PathBuf> {
     sys::reg_string(HKEY_CURRENT_USER, UNINSTALL_KEY, w!("InstallLocation"))
         .filter(|d| !d.trim().is_empty())
@@ -94,7 +79,6 @@ fn same_path(a: &Path, b: &Path) -> bool {
     norm(a) == norm(b)
 }
 
-/// This process runs from the install folder.
 pub fn is_installed_copy() -> bool {
     match (std::env::current_exe(), installed_exe()) {
         (Ok(me), Some(inst)) => same_path(&me, &inst),
@@ -102,7 +86,6 @@ pub fn is_installed_copy() -> bool {
     }
 }
 
-/// The folder of this copy when it is the installed one: it keeps all its files there.
 pub fn home() -> Option<PathBuf> {
     if !is_installed_copy() {
         return None;
@@ -110,26 +93,20 @@ pub fn home() -> Option<PathBuf> {
     std::env::current_exe().ok()?.parent().map(Path::to_path_buf)
 }
 
-/// Another copy is installed: the autostart entry belongs to it, not to this one.
 pub fn installed_elsewhere() -> bool {
     installed_exe().is_some_and(|e| e.exists()) && !is_installed_copy()
 }
 
-/// A build run from the source tree is never treated as a download to install.
 fn is_dev_build() -> bool {
     std::env::current_exe()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .is_ok_and(|e| e.contains("\\target\\debug\\") || e.contains("\\target\\release\\"))
 }
 
-/// Started by hand (no arguments) from a downloaded copy: show the installer.
 pub fn wanted(args: &[String]) -> bool {
     args.is_empty() && !is_installed_copy() && !is_dev_build()
 }
 
-/// The folder to install into for a folder the user picked: the picked one when it is
-/// Світло's own (named so, or empty), else a "Svitlo" folder made inside it. So removing
-/// Світло never touches anything that is not its own.
 pub fn target_for(picked: &Path) -> PathBuf {
     let name = picked.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
     let own = name == "svitlo" || name == "світло";
@@ -137,8 +114,6 @@ pub fn target_for(picked: &Path) -> PathBuf {
     if own || empty { picked.to_path_buf() } else { picked.join(FOLDER) }
 }
 
-/// Whether files can be written into `dir`, or, while it does not exist, where it would be
-/// made. Tried with a file that is deleted at once.
 pub fn writable(dir: &Path) -> bool {
     let mut d = dir;
     while !d.is_dir() {
@@ -153,12 +128,10 @@ pub fn writable(dir: &Path) -> bool {
     ok
 }
 
-/// Why `dir` will not do, if it will not.
 fn dir_problem(dir: &Path) -> Option<String> {
     (!writable(dir)).then(|| "Сюди можна писати лише з правами адміністратора. Оберіть іншу папку".to_string())
 }
 
-/// The Windows folder picker, opened where `start` is. `None` when it was cancelled.
 fn pick_folder(owner: HWND, start: &Path) -> Option<PathBuf> {
     unsafe {
         let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
@@ -186,7 +159,6 @@ fn installed_version() -> Option<String> {
     sys::reg_string(HKEY_CURRENT_USER, UNINSTALL_KEY, w!("DisplayVersion"))
 }
 
-/// The entry in "Installed apps" for the copy in `dir`.
 fn write_entry(dir: &Path) {
     let exe = dir.join(EXE);
     let (dir, exe) = (dir.to_string_lossy().into_owned(), exe.to_string_lossy().into_owned());
@@ -204,8 +176,6 @@ fn write_entry(dir: &Path) {
     sys::reg_set_dword(HKEY_CURRENT_USER, k, w!("NoRepair"), 1);
 }
 
-/// Rewritten by the installed copy at every start, so the version shown follows
-/// self-updates.
 pub fn register_entry() {
     if let Some(home) = home() {
         write_entry(&home);
@@ -233,7 +203,6 @@ fn desktop_link() -> Option<PathBuf> {
     known_folder(&FOLDERID_Desktop).map(|d| d.join(LINK))
 }
 
-/// Asks a running copy (installed or not) to quit, and waits for it.
 fn close_running() {
     unsafe {
         let Ok(h) = FindWindowW(HOST_CLASS, PCWSTR::null()) else { return };
@@ -248,8 +217,6 @@ fn close_running() {
     }
 }
 
-/// Removes what Світло put into `dir`, then the folder itself if nothing else is left in
-/// it. Files in use stay.
 fn remove_install(dir: &Path) {
     for f in FILES {
         let _ = std::fs::remove_file(dir.join(f));
@@ -263,9 +230,6 @@ fn remove_install(dir: &Path) {
     let _ = std::fs::remove_dir(dir);
 }
 
-/// Puts this exe into `dir` with everything around it. A copy installed elsewhere moves
-/// there, its settings and schedule with it; so do those of versions that kept them in
-/// the per-user folders.
 fn install(dir: &Path, autostart: bool, desktop: bool) -> Result<PathBuf, String> {
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     let exe = dir.join(EXE);
@@ -274,7 +238,6 @@ fn install(dir: &Path, autostart: bool, desktop: bool) -> Result<PathBuf, String
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     if !same_path(&me, &exe) {
         if exe.exists() {
-            // A copy that did not quit still holds its file: move it aside.
             update::swap(&exe, &me)?;
         } else {
             std::fs::copy(&me, &exe).map_err(|e| e.to_string())?;
@@ -320,7 +283,6 @@ fn uninstall() {
     unsafe {
         let _ = RegDeleteTreeW(HKEY_CURRENT_USER, UNINSTALL_KEY);
     }
-    // The files go once this process has quit (it runs from that folder): see `run`.
     if let Some(dir) = dir {
         REMOVE.store(Box::into_raw(Box::new(dir)), Ordering::Release);
     }
@@ -328,9 +290,6 @@ fn uninstall() {
 
 static REMOVE: AtomicPtr<PathBuf> = AtomicPtr::new(std::ptr::null_mut());
 
-/// After this process quits, a hidden `cmd` that waits three seconds deletes Світло's files
-/// in `dir`, its folders there, the folder itself if nothing else is in it, and the
-/// per-user folders of earlier versions.
 fn remove_later(dir: &Path) {
     let Ok(system) = std::env::var("SystemRoot") else { return };
     let cmd = format!("{system}\\System32\\cmd.exe");
@@ -372,8 +331,6 @@ fn remove_later(dir: &Path) {
     }
 }
 
-// ---------------------------------------------------------------- the window
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
     Install,
@@ -397,16 +354,11 @@ pub enum Hit {
     Second,
 }
 
-/// Everything the window shows.
 pub struct View<'a> {
     pub mode: Mode,
-    /// Version already installed, if any.
     pub installed: Option<&'a str>,
-    /// The folder to install into, or the one to remove.
     pub dir: &'a str,
-    /// Why that folder will not do.
     pub problem: Option<&'a str>,
-    /// The whole form, even though this version is installed ("Перевстановити").
     pub form: bool,
     pub autostart: bool,
     pub desktop: bool,
@@ -414,15 +366,12 @@ pub struct View<'a> {
 }
 
 impl View<'_> {
-    /// The same or a newer version is installed and the form was not asked for: offer to
-    /// open it.
     fn open_only(&self) -> bool {
         self.mode == Mode::Install
             && !self.form
             && self.installed.and_then(update::parse_version) >= update::parse_version(VERSION)
     }
 
-    /// The window's height for what it shows.
     pub fn height(&self) -> f32 {
         match self.mode {
             Mode::Install if self.open_only() => 262.0,
@@ -432,7 +381,6 @@ impl View<'_> {
     }
 }
 
-/// A long path shortened in the middle to fit: "C:\Users\…\Programs\Svitlo".
 fn fit_path(ui: &Ui<Hit>, path: &str, f: Font, width: f32) -> String {
     if ui.measure(path, f).0 <= width {
         return path.to_string();
@@ -455,7 +403,6 @@ fn toggle_row(ui: &mut Ui<Hit>, y: f32, label: &str, note: &str, on: bool, hit: 
     ui.toggle(W - 32.0 - 40.0, y + 6.0, on, hit);
 }
 
-/// The install folder: where it is, and a button to choose another.
 fn folder_row(ui: &mut Ui<Hit>, v: &View, y: f32, enabled: bool) {
     let p = ui.p;
     ui.text("Папка встановлення", Rect::new(32.0, y, W - 64.0, 18.0), SMALL, p.text2, Align::Start);
@@ -584,7 +531,6 @@ struct Setup {
 static STATE: AtomicPtr<Setup> = AtomicPtr::new(std::ptr::null_mut());
 
 fn state() -> Option<&'static mut Setup> {
-    // SAFETY: set once before the window is shown, freed after the message loop; UI thread only.
     unsafe { STATE.load(Ordering::Acquire).as_mut() }
 }
 
@@ -620,7 +566,6 @@ impl Setup {
         .height()
     }
 
-    /// The window grows or shrinks to what it shows, keeping its centre.
     fn fit(&self) {
         unsafe {
             let hwnd = self.s.hwnd;
@@ -642,7 +587,6 @@ impl Setup {
         }
     }
 
-    /// Shows the new stage right away (the work that follows blocks the message loop).
     fn show(&mut self, stage: Stage) {
         self.stage = stage;
         self.s.invalidate();
@@ -758,7 +702,6 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     }
 }
 
-/// Runs the installer or the uninstaller until its window closes.
 pub fn run(mode: Mode) {
     let Ok(gfx) = Gfx::new() else { return };
     unsafe {
@@ -847,8 +790,6 @@ mod tests {
         d
     }
 
-    /// A folder the user picks gets a "Svitlo" folder inside, unless it is Світло's own: so
-    /// removing Світло never touches anything else.
     #[test]
     fn picks_a_folder_of_its_own() {
         let base = temp("pick");
@@ -866,7 +807,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Removing an install takes Світло's files and folders and leaves everything else.
     #[test]
     fn removes_only_its_own_files() {
         let dir = temp("remove");

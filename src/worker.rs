@@ -1,6 +1,3 @@
-//! Background sync thread. Sleeps on a channel between polls, so it costs nothing while
-//! idle; results are posted to the UI thread as window messages.
-
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
@@ -14,20 +11,13 @@ use crate::update::{self, Found};
 
 pub const WM_WORKER: u32 = WM_APP + 2;
 
-/// Seconds between polls. The provider additionally aligns requests to a shared cache
-/// window, so a schedule change shows up in well under a minute.
 pub const POLL_SECS: u64 = 30;
 const RETRY_SECS: [u64; 5] = [5, 10, 20, 40, 60];
 
 pub enum Cmd {
     Refresh,
     SetRegion(String),
-    Lookup {
-        id: u32,
-        city: String,
-        street: String,
-    },
-    /// Ask GitHub for a newer version and download it.
+    Lookup { id: u32, city: String, street: String },
     CheckUpdate,
     Quit,
 }

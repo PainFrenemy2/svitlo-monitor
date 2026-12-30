@@ -1,5 +1,3 @@
-//! Windows integration: autostart, monitors, tray promotion, dark menus, memory trimming.
-
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 
@@ -34,12 +32,7 @@ pub fn open_url(url: &str) {
     }
 }
 
-/// Returns the pages this process touched to the OS. Called after windows close, so the
-/// idle app keeps only a sliver of memory resident.
-/// Deletes a folder with everything in it, for good (not to the Recycle Bin), quietly.
-/// Files in use stay; what can go goes.
 pub fn remove_tree(dir: &std::path::Path) {
-    // The shell wants a list of paths, each ended by a NUL, and the list by another NUL.
     let from: Vec<u16> = dir.as_os_str().encode_wide().chain([0, 0]).collect();
     let mut op = SHFILEOPSTRUCTW {
         wFunc: FO_DELETE,
@@ -58,14 +51,10 @@ pub fn trim_memory() {
     }
 }
 
-// ---------------------------------------------------------------- registry helpers
-
 pub fn reg_string(root: HKEY, key: PCWSTR, value: PCWSTR) -> Option<String> {
     reg_string_in(root, key, value, RRF_RT_REG_SZ)
 }
 
-/// A string from the 32-bit view of the registry, where 32-bit installers (EdgeUpdate)
-/// keep their entries.
 pub fn reg_string_32(root: HKEY, key: PCWSTR, value: PCWSTR) -> Option<String> {
     reg_string_in(root, key, value, RRF_RT_REG_SZ | RRF_SUBKEY_WOW6432KEY)
 }
@@ -109,8 +98,6 @@ fn reg_binary_first_byte(root: HKEY, key: PCWSTR, value: PCWSTR) -> Option<u8> {
     }
 }
 
-// ---------------------------------------------------------------- autostart
-
 const RUN: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const APPROVED: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
 const RUN_VALUE: PCWSTR = w!("SvitloMonitor");
@@ -119,10 +106,8 @@ fn run_command() -> String {
     format!("\"{}\" --autostart", exe_path())
 }
 
-/// Starts with Windows: registered in Run and not switched off in Task Manager / Settings.
 pub fn autostart_enabled() -> bool {
     let registered = reg_string(HKEY_CURRENT_USER, RUN, RUN_VALUE).is_some();
-    // StartupApproved: an even first byte = enabled, odd = disabled by the user.
     let disabled = reg_binary_first_byte(HKEY_CURRENT_USER, APPROVED, RUN_VALUE).is_some_and(|b| b & 1 == 1);
     registered && !disabled
 }
@@ -131,8 +116,6 @@ pub fn set_autostart(on: bool) {
     set_autostart_to(&exe_path(), on);
 }
 
-/// Autostart of `exe`. Turning it on also clears "disabled" set in Task Manager's Startup
-/// apps, which lists the entry under the exe's name and icon.
 pub fn set_autostart_to(exe: &str, on: bool) {
     unsafe {
         if on {
@@ -144,7 +127,6 @@ pub fn set_autostart_to(exe: &str, on: bool) {
     }
 }
 
-/// Removes every trace of autostart, Task Manager's switch included (uninstall).
 pub fn forget_autostart() {
     set_autostart(false);
     unsafe {
@@ -152,7 +134,6 @@ pub fn forget_autostart() {
     }
 }
 
-/// Keeps the autostart entry pointing at this exe if the user moved it.
 pub fn refresh_autostart_path() {
     if let Some(cmd) = reg_string(HKEY_CURRENT_USER, RUN, RUN_VALUE)
         && cmd != run_command()
@@ -161,11 +142,6 @@ pub fn refresh_autostart_path() {
     }
 }
 
-// ---------------------------------------------------------------- tray promotion
-
-/// Windows 11 puts new tray icons into the overflow menu. Marks ours as "shown on the
-/// taskbar" — the same switch as Settings → Personalisation → Taskbar → Other system tray
-/// icons. Returns `false` while Explorer has not registered the icon yet.
 pub fn promote_tray_icon() -> bool {
     let me = exe_path().to_lowercase();
     unsafe {
@@ -191,7 +167,6 @@ pub fn promote_tray_icon() -> bool {
             let sub = PCWSTR(name.as_ptr());
             let Some(path) = reg_string(root, sub, w!("ExecutablePath")) else { continue };
             let path = path.to_lowercase();
-            // Paths inside known folders are stored as "{FOLDERID}\rest\of\path".
             let same =
                 path == me || (path.starts_with('{') && path.find('}').is_some_and(|i| me.ends_with(&path[i + 1..])));
             if same {
@@ -212,15 +187,12 @@ pub fn promote_tray_icon() -> bool {
     }
 }
 
-// ---------------------------------------------------------------- dark context menus
-
-/// Lets popup menus follow the dark app theme (uxtheme ordinals 135/136, Windows 10 1903+).
 pub fn allow_dark_menus() {
     unsafe {
         let Ok(ux) = LoadLibraryExW(w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else { return };
         if let Some(f) = GetProcAddress(ux, PCSTR(135 as *const u8)) {
             let set_preferred_app_mode: extern "system" fn(i32) -> i32 = std::mem::transmute(f);
-            set_preferred_app_mode(1); // AllowDark
+            set_preferred_app_mode(1);
         }
         flush_menu_themes_with(ux);
     }
@@ -243,14 +215,10 @@ unsafe fn flush_menu_themes_with(ux: windows::Win32::Foundation::HMODULE) {
     }
 }
 
-// ---------------------------------------------------------------- monitors
-
 #[derive(Clone, Debug)]
 pub struct Monitor {
     pub handle: HMONITOR,
-    /// GDI device name, e.g. `\\.\DISPLAY2`: stable while the setup does not change.
     pub device: String,
-    /// Model name from EDID, e.g. "DELL U2720Q".
     pub model: String,
     pub rect: RECT,
     pub work: RECT,
@@ -343,7 +311,6 @@ unsafe extern "system" fn enum_monitor(mon: HMONITOR, _: HDC, _: *mut RECT, data
     }
 }
 
-/// GDI device name of a monitor, e.g. `\\.\DISPLAY2`.
 pub fn device_name(mon: HMONITOR) -> String {
     let mut mi = MONITORINFOEXW::default();
     mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
@@ -354,7 +321,6 @@ pub fn device_name(mon: HMONITOR) -> String {
     String::from_utf16_lossy(&mi.szDevice[..n])
 }
 
-/// Active monitors, left to right.
 pub fn monitors() -> Vec<Monitor> {
     let mut list: Vec<Monitor> = Vec::new();
     unsafe {
@@ -378,7 +344,6 @@ pub fn primary_monitor() -> HMONITOR {
     unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) }
 }
 
-/// Human-readable labels: model, plus position when models repeat.
 pub fn monitor_label(list: &[Monitor], i: usize) -> String {
     let m = &list[i];
     let mut name = if m.model.is_empty() { format!("Монітор {}", i + 1) } else { m.model.clone() };

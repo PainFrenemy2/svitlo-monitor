@@ -1,5 +1,3 @@
-//! A small, strict JSON parser: enough for the provider APIs without pulling in serde.
-
 #[derive(Debug, Clone, PartialEq)]
 pub enum Json {
     Null,
@@ -112,10 +110,9 @@ impl Parser<'_> {
     }
 
     fn string(&mut self) -> Result<String, String> {
-        self.i += 1; // opening quote
+        self.i += 1;
         let mut out = String::new();
         loop {
-            // Copy a run of plain bytes. Multi-byte UTF-8 never contains '"' or '\\'.
             let start = self.i;
             while self.i < self.b.len() && self.b[self.i] != b'"' && self.b[self.i] != b'\\' {
                 self.i += 1;

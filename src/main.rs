@@ -1,4 +1,3 @@
-//! Світло — a tray monitor of Ukrainian power-outage schedules.
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod app;
@@ -57,22 +56,18 @@ fn main() {
         return setup::run(setup::Mode::Install);
     }
 
-    // Started by the previous version after it put this exe in place: let it quit first.
     let updated = args.iter().position(|a| a == "--updated").and_then(|i| args.get(i + 1)?.parse::<u32>().ok());
     if let Some(pid) = updated {
         update::wait_for(pid);
     }
 
-    // One instance per user session; a second launch just opens the panel.
     let _mutex = unsafe { CreateMutexW(None, true, w!("Local\\SvitloMonitor.SingleInstance.v1")) };
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         if updated.is_some() {
-            // The old copy is still running (it did not quit in time): it stays.
             return;
         }
         unsafe {
             if let Ok(h) = FindWindowW(app::HOST_CLASS, PCWSTR::null()) {
-                // Let the running instance bring its panel to the front.
                 let mut pid = 0;
                 GetWindowThreadProcessId(h, Some(&mut pid));
                 let _ = AllowSetForegroundWindow(pid);

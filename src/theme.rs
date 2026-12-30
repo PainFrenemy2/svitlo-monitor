@@ -1,5 +1,3 @@
-//! Colours. Follows the Windows app theme (light/dark) and the taskbar theme for the tray icon.
-
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::core::w;
 
@@ -25,7 +23,6 @@ impl Color {
         Color { a: self.a * a, ..self }
     }
 
-    /// Linear blend towards `o` by `t` (0 = self, 1 = o).
     pub fn mix(self, o: Color, t: f32) -> Color {
         Color {
             r: self.r + (o.r - self.r) * t,
@@ -35,7 +32,6 @@ impl Color {
         }
     }
 
-    /// GDI `COLORREF` (0x00BBGGRR).
     pub fn colorref(self) -> u32 {
         let c = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
         c(self.r) | c(self.g) << 8 | c(self.b) << 16
@@ -123,12 +119,10 @@ fn personalize(value: windows::core::PCWSTR) -> Option<bool> {
     r.is_ok().then_some(data != 0)
 }
 
-/// Palette for app windows (Settings → Personalisation → Colours → app mode).
 pub fn app_palette() -> &'static Palette {
     if personalize(w!("AppsUseLightTheme")).unwrap_or(false) { &LIGHT } else { &DARK }
 }
 
-/// Whether the taskbar is light (affects the tray icon's neutral colours).
 pub fn taskbar_light() -> bool {
     personalize(w!("SystemUsesLightTheme")).unwrap_or(false)
 }

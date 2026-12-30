@@ -1,6 +1,3 @@
-//! `--snapshot <dir>`: renders the UI with sample data to PNG files (README pictures and
-//! visual checks without clicking through the app).
-
 use std::path::Path;
 
 use crate::app::SyncState;
@@ -32,7 +29,6 @@ pub fn save_png(path: &Path, w: u32, h: u32, bgra_premul: &[u8]) -> Result<(), S
     writer.write_image_data(&rgba).map_err(|e| e.to_string())
 }
 
-/// Icon sheet: every state at the common tray sizes, on dark and light taskbars.
 fn icons(g: &Gfx, dir: &Path) -> Result<(), String> {
     let states = [
         IconState::On,
@@ -71,7 +67,6 @@ fn bits(ranges: &[(usize, usize)]) -> u64 {
     ranges.iter().flat_map(|&(a, b)| a..=b).fold(0, |m, s| m | 1 << s)
 }
 
-/// The real schedules of 14 and 15 December 2026 (the test fixtures).
 fn sample_plan() -> Plan {
     let today = [
         bits(&[(16, 22), (37, 40)]),
@@ -135,7 +130,6 @@ struct Shot {
     view: View,
     hover: Option<(flyout::Hit, f32, f32)>,
     empty: bool,
-    /// Squeezed for a short screen.
     compact: bool,
 }
 
@@ -167,16 +161,11 @@ fn panel(g: &Gfx, dir: &Path, s: &Shot) -> Result<(), String> {
     })
 }
 
-/// The address search a settings shot shows.
 #[derive(Clone, Copy, PartialEq)]
 enum Search {
-    /// A street with a house: the queue was found and chosen.
     Street,
-    /// A village by its name alone, on two queues.
     Village,
-    /// A village by its name alone, on one queue but for a house outside the schedules.
     VillageOne,
-    /// The site turned the app away.
     Blocked,
 }
 
@@ -438,14 +427,12 @@ pub fn run(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// A taskbar shot: file name, light taskbar, watched queues, time, blink phase.
 type Strip = (&'static str, bool, &'static [usize], (u32, u32), bool);
 
 fn fmt_clock(hh: u32, mm: u32) -> String {
     format!("{hh:02}:{mm:02}")
 }
 
-/// The taskbar text as it sits on a Windows 11 taskbar, left of a simplified tray.
 fn taskbar_strip(
     g: &Gfx,
     path: &Path,
@@ -466,7 +453,6 @@ fn taskbar_strip(
     };
     c.fill(Rect::new(0.0, 0.0, w, h), bg);
     c.fill(Rect::new(0.0, 0.0, w, 1.0), edge);
-    // Tray: chevron, keyboard layout, network, volume, clock.
     let mut x = w - 8.0;
     let (cw, _) = g.measure("14.12.2026", Font::text(12.0));
     x -= cw + 12.0;

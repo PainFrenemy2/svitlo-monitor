@@ -1,19 +1,3 @@
-//! ПрАТ «Львівобленерго» (Lviv region).
-//!
-//! poweron.loe.lviv.ua shows the schedule ("ГПВ") as a picture, and next to it the same
-//! schedule as text, published together with the picture in one record of the site's API
-//! (`/api/menu_items/<id>`: "Today" and "Tomorrow"):
-//!
-//! ```text
-//! Графік погодинних відключень на 16.12.2026
-//! Інформація станом на 19:35 16.12.2026
-//! Група 1.2. Електроенергії немає з 09:30 до 13:00, з 16:30 до 18:30.
-//! ```
-//!
-//! The text is read rather than the picture: it is exact and comes with its own date.
-//! The queue of an address comes from the operator's address API (settlement, street,
-//! building → `chergGpv`).
-
 use std::time::{Duration, Instant};
 
 use super::{AddrRow, Fetched, LookupError, Provider, VILLAGE_ROWS, merge_rows, place_name, sort_rows};
@@ -26,8 +10,6 @@ const API: &str = "https://api.loe.lviv.ua/api";
 const POWER: &str = "https://power-api.loe.lviv.ua/api";
 pub const SITE: &str = "https://poweron.loe.lviv.ua/";
 
-/// The records the site shows as today's and tomorrow's schedule. Should the operator
-/// recreate them, the menu that lists them is read again (it is large: at most every 6 h).
 const TODAY: u32 = 238;
 const TOMORROW: u32 = 256;
 const REDISCOVER: Duration = Duration::from_secs(6 * 3600);
@@ -72,7 +54,6 @@ fn text(j: &Json, key: &str) -> String {
 }
 
 impl Lviv {
-    /// Reads the schedule menu for the ids of its "Today" and "Tomorrow" records.
     fn rediscover(&mut self, http: &Http) -> Result<(), String> {
         if self.rediscovered.is_some_and(|t| t.elapsed() < REDISCOVER) {
             return Err("графік на сайті обленерго переміщено".into());
@@ -93,7 +74,6 @@ impl Lviv {
         Ok(())
     }
 
-    /// One record: its text, or `None` when the record is not what it used to be.
     fn record(&self, http: &Http, slot: usize) -> Result<Option<String>, String> {
         let want = ["Today", "Tomorrow"][slot];
         match get_json(http, &format!("{API}/menu_items/{}", self.items[slot])) {
@@ -139,8 +119,6 @@ impl Provider for Lviv {
         Ok(Fetched { days: days.into_iter().map(|(d, _)| d).collect(), published, notice: None })
     }
 
-    /// Settlement → its streets matching `street` → the buildings on them with their
-    /// queue. A settlement alone is read whole only while it is small.
     fn lookup(&self, http: &Http, city: &str, street: &str) -> Result<Vec<AddrRow>, LookupError> {
         let city = place_name(city);
         let street = street.trim();
@@ -176,15 +154,12 @@ impl Provider for Lviv {
     }
 }
 
-/// Exact names first (any case); otherwise everything that contains the typed text, as
-/// the site matches, up to `max`.
 fn pick<'a>(found: &'a [Json], typed: &str, max: usize) -> Vec<&'a Json> {
     let typed = typed.to_lowercase();
     let exact: Vec<&Json> = found.iter().filter(|p| text(p, "name").to_lowercase() == typed).collect();
     if exact.is_empty() { found.iter().take(max).collect() } else { exact.into_iter().take(max).collect() }
 }
 
-/// Every building of a small settlement, page by page; a large one asks for a street.
 fn whole_place(http: &Http, id: u32, name: &str) -> Result<Vec<AddrRow>, LookupError> {
     let mut rows = Vec::new();
     for page in 1..=(VILLAGE_ROWS / 30 + 1) {
@@ -219,12 +194,8 @@ fn to_rows(accounts: &[Json], city: &str, street: &str) -> Vec<AddrRow> {
         .collect()
 }
 
-// ---------------------------------------------------------------- the schedule text
-
-/// A day of the schedule and when it was published (date, minute of the day).
 pub type Dated = (DayPlan, (Date, u32));
 
-/// `dd.mm.yyyy` at the start of `s`.
 fn date_at(s: &str) -> Option<Date> {
     let b = s.as_bytes();
     if b.len() < 10 || b[2] != b'.' || b[5] != b'.' {
@@ -236,7 +207,6 @@ fn date_at(s: &str) -> Option<Date> {
     ((1..=12).contains(&m) && (1..=31).contains(&d) && y > 2000).then(|| Date::new(y, m, d))
 }
 
-/// Minutes of `hh:mm` at the start of `s` (24:00 is the end of the day).
 fn time_at(s: &str) -> Option<u32> {
     let b = s.as_bytes();
     if b.len() < 5 || b[2] != b':' {
@@ -255,8 +225,6 @@ fn first_time(s: &str) -> Option<u32> {
     s.char_indices().find_map(|(i, _)| time_at(&s[i..]))
 }
 
-/// Half-hour slots covering every "з hh:mm до hh:mm" of a line; a period that does not
-/// start or end on a half hour takes the whole half hour.
 fn line_mask(line: &str) -> u64 {
     let mut mask = 0u64;
     let mut rest = line;
@@ -273,8 +241,6 @@ fn line_mask(line: &str) -> u64 {
     mask
 }
 
-/// The day, its masks and when it was published, from the text of one record. `None`
-/// for an empty record.
 pub fn parse_day(html: &str) -> Result<Option<Dated>, String> {
     let lines: Vec<String> = html
         .split(['<', '>'])
@@ -354,7 +320,6 @@ mod tests {
         assert_eq!(slots(q("1.2")), [(19, 26), (33, 37)]);
         assert_eq!(q("2.1"), 0);
         assert_eq!(slots(q("5.2")), [(26, 33), (41, 48)]);
-        // 06:15 takes the whole half hour from 06:00
         assert_eq!(slots(q("6.2")), [(12, 19)]);
         assert_eq!(q("3.1"), 0);
     }
@@ -383,7 +348,6 @@ mod tests {
         assert_eq!((rows[1].houses.as_str(), rows[1].queue), ("34", None));
     }
 
-    /// The real site (2 small requests).
     #[test]
     #[ignore]
     fn live_schedule() {
@@ -393,7 +357,6 @@ mod tests {
         println!("{:?} {:?}", f.days.iter().map(|d| d.date).collect::<Vec<_>>(), f.published);
     }
 
-    /// The real address API (a few small requests).
     #[test]
     #[ignore]
     fn live_lookup() {

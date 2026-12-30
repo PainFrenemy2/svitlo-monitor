@@ -1,5 +1,3 @@
-//! Notification-area icon: drawn at runtime for the current state, plus Windows toasts.
-
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS, DeleteObject, HGDIOBJ,
@@ -19,13 +17,9 @@ const ID: u32 = 1;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum IconState {
-    /// No queue chosen or no schedule yet.
     Idle,
-    /// Power is on and no outage is near.
     On,
-    /// An outage starts in `min` minutes; `alert` = the red phase of the last-minutes blink.
     Soon { min: u32, alert: bool },
-    /// Scheduled outage now.
     Off,
 }
 
@@ -58,7 +52,6 @@ impl Tray {
         NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: self.hwnd, uID: ID, ..Default::default() }
     }
 
-    /// Updates icon and tooltip; re-adds the icon after Explorer restarts.
     pub fn show(&mut self, g: &Gfx, state: IconState, tip: &str, dpi: u32) {
         let size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi) }.max(16);
         let light = crate::theme::taskbar_light();
@@ -99,12 +92,10 @@ impl Tray {
         }
     }
 
-    /// Explorer restarted: the icon must be added again.
     pub fn reset(&mut self) {
         self.added = false;
     }
 
-    /// A Windows notification (toast) from the tray icon.
     pub fn toast(&self, g: &Gfx, title: &str, body: &str, state: IconState, dpi: u32) {
         let size = unsafe { GetSystemMetricsForDpi(SM_CXICON, dpi) }.max(32);
         let big = render_icon(g, state, size as u32, false).ok();
@@ -137,7 +128,6 @@ impl Tray {
     }
 }
 
-/// Draws the icon for `state` into a `size`×`size` canvas.
 pub fn draw_icon(c: &Canvas, state: IconState, size: f32, light_taskbar: bool) {
     let s = size;
     let tile = Rect::new(0.0, 0.0, s, s).inset(s * 0.03, s * 0.03);
@@ -172,7 +162,6 @@ pub fn draw_icon(c: &Canvas, state: IconState, size: f32, light_taskbar: bool) {
             c.round(tile, radius, bg);
             let text = min.to_string();
             let fs = if text.len() >= 2 { s * 0.66 } else { s * 0.78 };
-            // Nudge up a little: digits sit on the baseline, without descenders.
             let r = Rect::new(0.0, -s * 0.03, s, s);
             c.text(&text, r, Font::display(fs, 700), fg, Align::Center, Align::Center);
         }
@@ -182,7 +171,6 @@ pub fn draw_icon(c: &Canvas, state: IconState, size: f32, light_taskbar: bool) {
             if let Ok(g) = c.g.bolt((s - bs) / 2.0, (s - bs) / 2.0, bs) {
                 c.geometry(&g.cast().unwrap(), Color::hex(0xFFFFFF));
             }
-            // Strike-through with a gap so it reads as "no power" even at 16 px.
             let w = (s / 16.0).max(1.0);
             let (x0, y0, x1, y1) = (s * 0.18, s * 0.18, s * 0.82, s * 0.82);
             c.line(x0, y0, x1, y1, Color::hex(0xE5342A), w * 3.4);
@@ -204,7 +192,6 @@ pub fn render_icon(g: &Gfx, state: IconState, size: u32, light_taskbar: bool) ->
     to_hicon(&px, size as i32)
 }
 
-/// Premultiplied BGRA → an alpha icon (icons use straight alpha).
 fn to_hicon(px: &[u8], size: i32) -> Result<HICON> {
     unsafe {
         let bmi = BITMAPINFO {

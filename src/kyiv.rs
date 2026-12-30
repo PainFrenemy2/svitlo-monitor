@@ -1,8 +1,3 @@
-//! Calendar arithmetic and Kyiv wall-clock time.
-//!
-//! Outage schedules are published in Kyiv local time, so every "now" is computed in the
-//! Europe/Kyiv zone ("FLE Standard Time" in Windows) regardless of the PC's own time zone.
-
 use std::sync::OnceLock;
 
 use windows::Win32::Foundation::SYSTEMTIME;
@@ -24,7 +19,6 @@ impl Date {
         Date { y, m, d }
     }
 
-    /// Days since 1970-01-01 in the proleptic Gregorian calendar.
     pub fn days(self) -> i64 {
         let y = if self.m <= 2 { self.y as i64 - 1 } else { self.y as i64 };
         let era = if y >= 0 { y } else { y - 399 } / 400;
@@ -53,12 +47,10 @@ impl Date {
         Self::from_days(self.days() + n)
     }
 
-    /// 0 = Monday … 6 = Sunday.
     pub fn weekday(self) -> usize {
         (self.days() + 3).rem_euclid(7) as usize
     }
 
-    /// Parses `YYYY-MM-DD`; anything after the tenth character is ignored.
     pub fn parse(s: &str) -> Option<Self> {
         let b = s.as_bytes();
         if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
@@ -78,23 +70,18 @@ impl Date {
     }
 }
 
-/// A moment expressed on the Kyiv wall clock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Now {
     pub date: Date,
-    /// Seconds since Kyiv midnight.
     pub sec: u32,
-    /// Real Unix time (UTC seconds).
     pub unix: i64,
 }
 
 impl Now {
-    /// Minutes since Kyiv midnight.
     pub fn minute(&self) -> u32 {
         self.sec / 60
     }
 
-    /// Wall-clock minute counter: `days * 1440 + minute`. All schedule maths uses it.
     pub fn abs_min(&self) -> i64 {
         self.date.days() * 1440 + self.minute() as i64
     }
@@ -103,7 +90,6 @@ impl Now {
         self.date.days() * 86_400 + self.sec as i64
     }
 
-    /// A synthetic moment (tests, screenshots).
     pub fn at(date: Date, hh: u32, mm: u32) -> Self {
         Now { date, sec: hh * 3600 + mm * 60, unix: 1_797_000_000 }
     }
@@ -117,7 +103,6 @@ fn kyiv_zone() -> Option<&'static DYNAMIC_TIME_ZONE_INFORMATION> {
             if EnumDynamicTimeZoneInformation(i, &mut tz) != 0 {
                 break;
             }
-            // Windows leaves garbage after the terminator: only the part before it counts.
             if tz
                 .TimeZoneKeyName
                 .split(|&c| c == 0)
@@ -146,7 +131,6 @@ pub fn now() -> Now {
     })
 }
 
-/// Kyiv wall-clock time of a Unix timestamp.
 pub fn from_unix(unix: i64) -> Option<Now> {
     let ticks = (unix + 11_644_473_600).checked_mul(10_000_000)? as u64;
     let ft = windows::Win32::Foundation::FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
@@ -180,8 +164,8 @@ mod tests {
 
     #[test]
     fn weekday_and_parse() {
-        assert_eq!(Date::new(2026, 12, 14).weekday(), 0); // Monday
-        assert_eq!(Date::new(1970, 1, 1).weekday(), 3); // Thursday
+        assert_eq!(Date::new(2026, 12, 14).weekday(), 0);
+        assert_eq!(Date::new(1970, 1, 1).weekday(), 3);
         assert_eq!(Date::parse("2026-12-14T22:10:54+00:00"), Some(Date::new(2026, 12, 14)));
         assert_eq!(Date::parse("2026-13-14"), None);
         assert_eq!(Date::parse("bad"), None);
@@ -189,10 +173,8 @@ mod tests {
 
     #[test]
     fn converts_unix_to_kyiv() {
-        // 2026-12-14 20:36:21 UTC = 22:36:21 in Kyiv (EET, UTC+2)
         let n = from_unix(1_797_280_581).unwrap();
         assert_eq!((n.date, n.sec), (Date::new(2026, 12, 14), 22 * 3600 + 36 * 60 + 21));
-        // Summer time: 2026-07-01 12:00 UTC = 15:00 (EEST, UTC+3)
         let n = from_unix(1_782_907_200).unwrap();
         assert_eq!((n.date, n.minute()), (Date::new(2026, 7, 1), 15 * 60));
     }

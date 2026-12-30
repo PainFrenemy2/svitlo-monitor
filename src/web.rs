@@ -1,14 +1,3 @@
-//! The official address search in a small browser window, for when the oblenergo site turns
-//! programs away. The window is the WebView2 engine that ships with Windows (Edge): a real
-//! browser on the official page passes the site's check by itself, or with one click of
-//! the person at the screen, and then the result table is read from that page. Nothing is
-//! hidden: the window shows the site while the search runs and closes with the answer.
-//!
-//! WebView2Loader.dll is not needed: like the open-source loaders (OpenWebView2Loader,
-//! go-webview2) the engine's own DLL is found through the EdgeUpdate registry entry, so the
-//! app stays a single small exe. The engine is loaded the first time a search needs it.
-//! Only the interface methods used here are declared; their order follows WebView2.h.
-
 #![allow(non_snake_case, clippy::upper_case_acronyms)]
 
 use std::ffi::c_void;
@@ -27,8 +16,6 @@ use crate::app::{App, try_app};
 use crate::providers::{STREET_PARTS, VILLAGE_ROWS, place_name, sort_rows, volyn};
 
 pub const CLASS: PCWSTR = w!("SvitloMonitorWeb");
-
-// ====================================================================== WebView2 interfaces
 
 #[interface("b96d755e-0319-4e92-a296-23436f46a1fc")]
 pub unsafe trait ICoreWebView2Environment: IUnknown {
@@ -113,18 +100,13 @@ unsafe trait IScriptCompleted: IUnknown {
     fn Invoke(&self, result: HRESULT, json: PCWSTR) -> HRESULT;
 }
 
-/// What the engine reports, in order.
 pub enum Step {
     Environment(Option<ICoreWebView2Environment>),
     Controller(Option<ICoreWebView2Controller>),
-    /// A page finished loading: the site's check, the form or the search's answer.
     Loaded,
-    /// What the page script returned, as JSON.
     Answer(String),
 }
 
-/// Where the engine's reports go, with the search they belong to. They arrive on the
-/// thread that started the engine.
 #[derive(Clone, Copy)]
 pub struct Sink {
     pub to: fn(u32, Step),
@@ -184,14 +166,8 @@ impl IScriptCompleted_Impl for ScriptCompleted_Impl {
     }
 }
 
-// ====================================================================== the engine
-
-/// `CreateWebViewEnvironmentWithOptionsInternal(check_running, runtime_type, user_data,
-/// options, handler)`; runtime type 0 is the installed (evergreen) runtime.
 type CreateEnvironment = unsafe extern "system" fn(i32, i32, PCWSTR, *mut c_void, *mut c_void) -> HRESULT;
 
-/// The engine DLL of the installed WebView2 Runtime (stable channel), machine-wide or for
-/// this user: `<EBWebView>\EBWebView\x64\EmbeddedBrowserWebView.dll`.
 fn engine_dll() -> Option<PathBuf> {
     let key = w!("Software\\Microsoft\\EdgeUpdate\\ClientState\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}");
     [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER].into_iter().find_map(|root| {
@@ -201,8 +177,6 @@ fn engine_dll() -> Option<PathBuf> {
     })
 }
 
-/// The engine's entry point. Loaded once and kept: the engine may still be winding down
-/// its threads after a window closes, and a search is rare.
 fn engine() -> Option<CreateEnvironment> {
     static ENGINE: OnceLock<Option<usize>> = OnceLock::new();
     let f = (*ENGINE.get_or_init(|| unsafe {
@@ -212,7 +186,6 @@ fn engine() -> Option<CreateEnvironment> {
     Some(unsafe { std::mem::transmute::<usize, CreateEnvironment>(f) })
 }
 
-/// A search in progress, in its window.
 pub struct Search {
     pub hwnd: HWND,
     url: HSTRING,
@@ -220,7 +193,6 @@ pub struct Search {
     sink: Sink,
     controller: Option<ICoreWebView2Controller>,
     view: Option<ICoreWebView2>,
-    /// The answer was read (or the engine failed): closing the window is not a cancel.
     pub done: bool,
 }
 
@@ -238,8 +210,6 @@ impl Drop for Search {
     }
 }
 
-/// Starts the engine in `hwnd` (the search then owns the window): it opens `url` and fills
-/// the form there with the address. `None` when Windows has no WebView2 Runtime.
 pub fn open(hwnd: HWND, data: &Path, url: &str, city: &str, street: &str, sink: Sink) -> Option<Search> {
     let create = engine()?;
     let handler: IEnvironmentCompleted = EnvironmentCompleted(sink).into();
@@ -257,8 +227,6 @@ pub fn open(hwnd: HWND, data: &Path, url: &str, city: &str, street: &str, sink: 
 }
 
 impl Search {
-    /// Takes the engine's next step; `Ok(Some(page))` once the page holds the search's
-    /// answer, `Err` when the engine could not start.
     pub fn step(&mut self, step: Step) -> Result<Option<String>, ()> {
         unsafe {
             match step {
@@ -297,7 +265,6 @@ impl Search {
         Ok(None)
     }
 
-    /// The page fills the window.
     pub fn fit(&self) {
         if let Some(c) = &self.controller {
             let mut r = RECT::default();
@@ -309,7 +276,6 @@ impl Search {
     }
 }
 
-/// `s` as a JavaScript string literal.
 fn js_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -327,11 +293,6 @@ fn js_string(s: &str) -> String {
     out
 }
 
-/// Runs after every page load. On the search form it fills in the place and the street and
-/// sends them; a place alone is sent once per [`STREET_PARTS`] vowel, since the site needs a
-/// street. Each answer's table is kept in the tab's session storage; after the last search
-/// the script returns the tables and the page. On anything else (the site's check) it
-/// returns "" and waits for the next page.
 fn search_script(city: &str, street: &str) -> String {
     let parts: Vec<String> = if street.trim().is_empty() {
         STREET_PARTS.iter().map(|p| js_string(p)).collect()
@@ -369,9 +330,6 @@ fn search_script(city: &str, street: &str) -> String {
     )
 }
 
-// ====================================================================== window and app glue
-
-/// The search window over `owner`, not shown yet.
 fn window(owner: HWND, instance: HINSTANCE) -> Option<HWND> {
     unsafe {
         let dpi = GetDpiForWindow(owner).max(96);
@@ -405,11 +363,8 @@ fn window(owner: HWND, instance: HINSTANCE) -> Option<HWND> {
 }
 
 impl App {
-    /// The site turned the program away from the address search `id`: the search goes on
-    /// in a browser window over `owner`, on the official page. `false` when it cannot.
     pub fn web_search(&mut self, id: u32, owner: HWND) -> bool {
         drop(self.web.take());
-        // The browser search fills in the Volyn site's form; other regions have none.
         if self.cfg.region != "volyn" {
             return false;
         }
@@ -450,7 +405,6 @@ impl App {
                     sort_rows(&mut rows);
                     Ok(rows)
                 }
-                // Not the answer yet (a page in between).
                 Err(_) => return,
             },
             Err(()) => Err(()),
@@ -478,8 +432,6 @@ impl App {
                 return Some(LRESULT(1));
             },
             WM_DESTROY => {
-                // Taken out before it is dropped (dropping closes the engine), and the
-                // window is already going.
                 let (id, mut s) = self.web.take()?;
                 s.hwnd = HWND::default();
                 let cancelled = !s.done;
@@ -535,7 +487,6 @@ mod tests {
         assert!(street.contains(r#"const city = "Луцьк", parts = ["Шевченка"]"#), "{street}");
     }
 
-    /// Streets of the stand-in village, as (street, houses, queue).
     const STREETS: [(&str, &str, &str); 4] = [
         ("Миру", "1, 2", "4.1"),
         ("Садова", "3, 5", "4.1"),
@@ -560,9 +511,6 @@ mod tests {
         String::from_utf8_lossy(&bytes).into_owned()
     }
 
-    /// A stand-in for the oblenergo form on 127.0.0.1 that behaves like the real one: both
-    /// fields are required, a search without a street is ignored, and streets are found by
-    /// any part of their name. Returns the address and the bodies posted to it.
     fn fake_site() -> (String, std::sync::mpsc::Receiver<String>) {
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/cherga/", server.local_addr().unwrap());
@@ -572,7 +520,6 @@ mod tests {
                 let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
                 let mut buf = vec![0u8; 64 * 1024];
                 let mut got = Vec::new();
-                // The headers, then as much body as Content-Length says.
                 while let Ok(n) = conn.read(&mut buf) {
                     if n == 0 {
                         break;
@@ -647,8 +594,6 @@ mod tests {
         unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
     }
 
-    /// One search through the real WebView2 engine in a window that is never shown (closing
-    /// the search destroys it). Returns the rows found and the bodies the page posted.
     unsafe fn browse(
         url: &str,
         posted: &std::sync::mpsc::Receiver<String>,
@@ -704,8 +649,6 @@ mod tests {
         }
     }
 
-    /// The whole search through the real WebView2 engine against a local stand-in of the
-    /// form: no window is shown and the oblenergo site is not touched.
     #[test]
     #[ignore]
     fn fills_the_form_and_reads_the_answer() {
@@ -714,7 +657,6 @@ mod tests {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             let (url, posted) = fake_site();
 
-            // A place alone: one search per vowel, never one without a street.
             let (rows, bodies) = browse(&url, &posted, "с. Боголюби", "");
             assert_eq!(bodies.len(), STREET_PARTS.len(), "{bodies:?}");
             assert!(bodies.iter().all(|b| b.starts_with("formCity=%D0%91%D0%BE%D0%B3%D0%BE%D0%BB%D1%8E%D0%B1%D0%B8&")));
@@ -724,7 +666,6 @@ mod tests {
             assert_eq!(rows[1].queue, None);
             assert_eq!(rows[0].queue, crate::schedule::queue_index("4.1"));
 
-            // With a street: one search.
             let (rows, bodies) = browse(&url, &posted, "Боголюби", "Миру");
             assert_eq!(bodies.len(), 1, "{bodies:?}");
             assert_eq!(form_value(&bodies[0], "formStreet"), "Миру");

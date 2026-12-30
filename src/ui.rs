@@ -1,8 +1,3 @@
-//! Tiny immediate-mode toolkit shared by the panel and the settings window.
-//!
-//! Every frame the window lays itself out from scratch and draws; interactive pieces
-//! register a hit zone. Running the same code without a canvas measures the layout.
-
 use crate::gfx::{Align, Canvas, Font, Gfx, Rect, glyph};
 use crate::theme::{Color, Palette};
 
@@ -47,8 +42,6 @@ impl<'a, H: Copy + PartialEq> Ui<'a, H> {
         self.pressed == Some(h) && self.hover == Some(h)
     }
 
-    // ------------------------------------------------------------ primitives
-
     pub fn fill(&self, r: Rect, c: Color) {
         if let Some(cv) = self.c {
             cv.fill(r, c);
@@ -85,7 +78,6 @@ impl<'a, H: Copy + PartialEq> Ui<'a, H> {
         }
     }
 
-    /// Wrapped paragraph; returns its height.
     pub fn para(&self, s: &str, x: f32, y: f32, w: f32, f: Font, c: Color) -> f32 {
         let h = self.g.measure_wrapped(s, f, w);
         if let Some(cv) = self.c {
@@ -116,8 +108,6 @@ impl<'a, H: Copy + PartialEq> Ui<'a, H> {
             self.round(r, radius, self.p.hover);
         }
     }
-
-    // ------------------------------------------------------------ widgets
 
     pub fn icon_button(&mut self, r: Rect, g: char, h: H, spin_deg: Option<f32>) {
         self.zone(r, h);
@@ -169,7 +159,6 @@ impl<'a, H: Copy + PartialEq> Ui<'a, H> {
         self.text(label, r, BODY.semibold(), fg, Align::Center);
     }
 
-    /// Text link with an optional trailing glyph; returns its width.
     #[allow(clippy::too_many_arguments)]
     pub fn link(
         &mut self,
@@ -195,7 +184,6 @@ impl<'a, H: Copy + PartialEq> Ui<'a, H> {
         w
     }
 
-    /// Windows 11 style switch, 40×20, at (x, y).
     pub fn toggle(&mut self, x: f32, y: f32, on: bool, h: H) {
         let r = Rect::new(x, y, 40.0, 20.0);
         self.zone(r.inset(-4.0, -6.0), h);
@@ -228,7 +216,6 @@ impl<'a, H: Copy + PartialEq> Ui<'a, H> {
         }
     }
 
-    /// Segmented control; `hit(i)` builds the zone id for item `i`.
     pub fn segmented(&mut self, r: Rect, items: &[&str], selected: usize, enabled: bool, hit: impl Fn(usize) -> H) {
         let p = self.p;
         self.round(r, 6.0, p.card2);
@@ -252,7 +239,6 @@ impl<'a, H: Copy + PartialEq> Ui<'a, H> {
         }
     }
 
-    /// A combo-box look-alike that opens a menu.
     pub fn dropdown(&mut self, r: Rect, label: &str, h: H) {
         self.zone(r, h);
         let p = self.p;
@@ -263,12 +249,10 @@ impl<'a, H: Copy + PartialEq> Ui<'a, H> {
         self.icon(glyph::CHEVRON_DOWN, Rect::new(r.r() - 32.0, r.y, 24.0, r.h), 10.0, p.text2);
     }
 
-    /// Small rotating arc used while something loads.
     pub fn spinner(&self, cx: f32, cy: f32, radius: f32, t: f32, c: Color) {
         if self.c.is_none() {
             return;
         }
-        // Eight dots with fading opacity: cheap and crisp at any DPI.
         for i in 0..8 {
             let a = (i as f32 / 8.0) * std::f32::consts::TAU + t * 6.0;
             let alpha = 0.2 + 0.8 * (i as f32 / 7.0);

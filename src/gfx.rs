@@ -1,6 +1,3 @@
-//! Direct2D / DirectWrite helpers. All drawing is in DIPs; render targets are software
-//! (no GPU device, so no driver DLLs and almost no memory), which is plenty for a small UI.
-
 use std::cell::RefCell;
 
 use windows::Win32::Foundation::HWND;
@@ -15,7 +12,6 @@ use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::theme::Color;
 
-/// Straight colour channel from a premultiplied one.
 pub fn unpremultiply(c: u8, a: u8) -> u8 {
     (c as u32 * 255 + a as u32 / 2).checked_div(a as u32).map_or(0, |v| v.min(255) as u8)
 }
@@ -91,7 +87,6 @@ pub enum Align {
     End,
 }
 
-/// Icon font glyphs (Segoe Fluent Icons / Segoe MDL2 Assets share these code points).
 pub mod glyph {
     pub const REFRESH: char = '\u{E72C}';
     pub const SETTINGS: char = '\u{E713}';
@@ -185,7 +180,6 @@ impl Gfx {
         }
     }
 
-    /// Width and height of a single line of text.
     pub fn measure(&self, s: &str, f: Font) -> (f32, f32) {
         self.layout(s, f, 10_000.0, 1000.0, false)
             .and_then(|l| unsafe {
@@ -196,7 +190,6 @@ impl Gfx {
             .unwrap_or((0.0, 0.0))
     }
 
-    /// Height of `s` wrapped to `width`.
     pub fn measure_wrapped(&self, s: &str, f: Font, width: f32) -> f32 {
         self.layout(s, f, width, 10_000.0, true)
             .and_then(|l| unsafe {
@@ -216,7 +209,6 @@ impl Gfx {
         Ok(f)
     }
 
-    /// A transparent offscreen surface of `w`×`h` pixels drawn at `dpi`.
     pub fn offscreen(&self, w: u32, h: u32, dpi: f32) -> Result<Offscreen> {
         unsafe {
             let bmp = self.wic()?.CreateBitmap(w, h, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)?;
@@ -236,7 +228,6 @@ impl Gfx {
         }
     }
 
-    /// A software render target bound to a window.
     pub fn window_target(&self, hwnd: HWND, w: u32, h: u32, dpi: f32) -> Result<ID2D1HwndRenderTarget> {
         unsafe {
             let props = D2D1_RENDER_TARGET_PROPERTIES {
@@ -259,7 +250,6 @@ impl Gfx {
         }
     }
 
-    /// The lightning bolt of the logo fitted into a square at (`x`, `y`) of side `s`.
     pub fn bolt(&self, x: f32, y: f32, s: f32) -> Result<ID2D1PathGeometry> {
         const PTS: [(f32, f32); 7] =
             [(9.5, 2.0), (16.5, 2.0), (13.0, 9.5), (18.0, 9.5), (8.5, 22.0), (11.0, 13.0), (6.0, 13.0)];
@@ -277,11 +267,7 @@ impl Gfx {
         }
     }
 
-    /// A house (roof with a chimney, walls) with its window cut out, fitted into a square
-    /// at (`x`, `y`) of side `s`; the window's rectangle comes with it.
     pub fn house(&self, x: f32, y: f32, s: f32) -> Result<(ID2D1PathGeometry, Rect)> {
-        // On a 24-unit grid: the roof rises from eaves at 11.4 to 2.5 (slope 0.89), the
-        // chimney stands on it between x 15.5 and 18.5.
         const BODY: [(f32, f32); 11] = [
             (12.0, 2.5),
             (15.5, 5.6),
@@ -324,7 +310,6 @@ pub struct Offscreen {
 }
 
 impl Offscreen {
-    /// Premultiplied BGRA pixels, top-down.
     pub fn pixels(&self) -> Result<Vec<u8>> {
         let mut buf = vec![0u8; (self.w * self.h * 4) as usize];
         let rect = WICRect { X: 0, Y: 0, Width: self.w as i32, Height: self.h as i32 };
@@ -337,7 +322,6 @@ fn d2c(c: Color) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r: c.r, g: c.g, b: c.b, a: c.a }
 }
 
-/// Immediate-mode drawing on any render target.
 pub struct Canvas<'a> {
     pub rt: &'a ID2D1RenderTarget,
     pub g: &'a Gfx,
@@ -391,13 +375,11 @@ impl<'a> Canvas<'a> {
         unsafe { self.rt.FillGeometry(g, self.b(c), None) }
     }
 
-    /// Single line of text in `r`, trimmed with an ellipsis.
     pub fn text(&self, s: &str, r: Rect, f: Font, c: Color, h: Align, v: Align) {
         let Ok(l) = self.g.layout(s, f, r.w, r.h, false) else { return };
         self.draw_layout(&l, r, c, h, v);
     }
 
-    /// Wrapped text starting at the top of `r`.
     pub fn text_wrapped(&self, s: &str, r: Rect, f: Font, c: Color, h: Align) {
         let Ok(l) = self.g.layout(s, f, r.w, r.h, true) else { return };
         self.draw_layout(&l, r, c, h, Align::Start);
@@ -433,7 +415,6 @@ impl<'a> Canvas<'a> {
         unsafe { self.rt.SetTransform(&Matrix3x2::identity()) }
     }
 
-    /// Vertical linear gradient filling a rounded rectangle.
     pub fn round_gradient(&self, r: Rect, radius: f32, top: Color, bottom: Color) {
         unsafe {
             let stops = [
@@ -455,8 +436,6 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// Light falling on a rounded rectangle from a point: `c` at (`cx`, `cy`), fading out
-    /// at `reach`.
     pub fn round_glow(&self, r: Rect, radius: f32, cx: f32, cy: f32, reach: f32, c: Color) {
         unsafe {
             let stops = [
@@ -480,7 +459,6 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// Fills a geometry with a vertical gradient over `r`.
     pub fn geometry_gradient(&self, g: &ID2D1Geometry, r: Rect, top: Color, bottom: Color) {
         unsafe {
             let stops = [
@@ -501,7 +479,6 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// The app mark: a dark rounded square with the yellow bolt.
     pub fn logo(&self, x: f32, y: f32, s: f32) {
         let r = Rect::new(x, y, s, s);
         self.round_gradient(r, s * 0.26, Color::hex(0x2C3344), Color::hex(0x10131C));

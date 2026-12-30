@@ -1,10 +1,3 @@
-//! Application state and the hidden host window that owns the tray icon, timers and the
-//! connection to the sync thread.
-//!
-//! Everything runs on the UI thread. Handlers can be re-entered through synchronous Win32
-//! calls (showing a window activates another, etc.), so windows are never freed inside a
-//! handler: they are hidden, destroyed via posted messages and reaped from the message loop.
-
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::mpsc::Sender;
 
@@ -35,10 +28,7 @@ use crate::worker::{self, Cmd, Event, WM_WORKER};
 pub const HOST_CLASS: PCWSTR = w!("SvitloMonitorHost");
 pub const WM_SHOW_PANEL: u32 = WM_APP + 3;
 pub const WM_REAP: u32 = WM_APP + 4;
-/// The taskbar was rearranged; posted by the label's event hook.
 pub const WM_LABEL_LAYOUT: u32 = WM_APP + 5;
-/// UI Automation found the clock on a taskbar: wParam the taskbar, lParam pixels from its
-/// right edge (0: not found).
 pub const WM_LABEL_CLOCK: u32 = WM_APP + 6;
 
 const TIMER_TICK: usize = 1;
@@ -50,7 +40,6 @@ const NIN_KEYSELECT: u32 = 0x401;
 
 #[derive(Default)]
 pub struct SyncState {
-    /// A user-visible refresh is running (initial load or the refresh button).
     pub busy: bool,
     pub last_ok: Option<i64>,
     pub error: Option<String>,
@@ -69,18 +58,11 @@ pub struct App {
     pub pal: &'static Palette,
     pub flyout: Option<Box<Flyout>>,
     pub settings: Option<Box<Settings>>,
-    /// The address search going on in a browser window, with its id.
     pub web: Option<(u32, crate::web::Search)>,
-    /// The state in words, on each chosen taskbar.
     pub labels: Vec<Label>,
-    /// Finds the clock on other monitors' taskbars while labels sit there.
     pub clock: Option<ClockFinder>,
-    /// A newer version: downloaded and waiting for the windows to close, or one this copy
-    /// cannot put in place itself.
     pub upgrade: Option<Upgrade>,
-    /// When to ask GitHub for a new version next (Unix seconds).
     next_update: i64,
-    /// What a click on the last notification opens, if not the panel.
     toast_url: Option<&'static str>,
     toast_at: u64,
     pub flyout_hidden_at: u64,
@@ -94,10 +76,8 @@ pub struct App {
     trimmed: bool,
 }
 
-/// A version newer than this one.
 pub enum Upgrade {
     Ready(Update),
-    /// The exe could not be replaced (a write-protected folder): the user gets it from GitHub.
     Manual(String),
 }
 
@@ -114,7 +94,6 @@ static APP: AtomicPtr<App> = AtomicPtr::new(std::ptr::null_mut());
 
 pub fn try_app() -> Option<&'static mut App> {
     let p = APP.load(Ordering::Acquire);
-    // SAFETY: set once before the message loop, never freed; UI thread only.
     (!p.is_null()).then(|| unsafe { &mut *p })
 }
 
@@ -152,9 +131,6 @@ pub fn register_class(instance: HINSTANCE, name: PCWSTR, proc: WNDPROC, icon: bo
     }
 }
 
-/// Runs the tray app until the user quits.
-/// `autostart`: started with Windows (no panel); `updated`: started by the previous version;
-/// `installed`: started by the installer, which already set up autostart as the user chose.
 pub fn run(autostart: bool, updated: bool, installed: bool) {
     unsafe {
         let instance: HINSTANCE = GetModuleHandleW(None).map(Into::into).unwrap_or_default();
@@ -235,7 +211,6 @@ pub fn run(autostart: bool, updated: bool, installed: bool) {
         if setup::is_installed_copy() {
             setup::register_entry();
         }
-        // Baselines, so start-up itself never produces notifications.
         app.notifier.plan_updated(&app.plan, &app.cfg, &now);
         app.notifier.tick(&app.plan, &app.cfg, &now);
         app.tick();
@@ -269,7 +244,6 @@ impl App {
         (unsafe { GetTickCount64() }.saturating_sub(self.started)) as f32 / 1000.0
     }
 
-    /// Tray icon of one queue.
     fn queue_icon(&self, q: usize, now: &Now) -> IconState {
         let st = status(&self.plan, q, now);
         match st.power {
@@ -280,8 +254,6 @@ impl App {
                     let secs = start * 60 - now.abs_sec();
                     let min = ((secs + 59) / 60).max(1) as u32;
                     if secs <= self.cfg.warn_min as i64 * 60 {
-                        // The last five minutes blink between orange and red, in step with
-                        // the taskbar text.
                         let alert = secs <= label::ALERT_SECS && now.unix % 2 == 1;
                         IconState::Soon { min, alert }
                     } else {
@@ -293,8 +265,6 @@ impl App {
         }
     }
 
-    /// The most urgent state among the watched queues: an outage about to start comes first
-    /// (something to act on), then an outage in progress.
     fn icon_state(&self, now: &Now) -> IconState {
         let states: Vec<IconState> = self.cfg.queues.iter().map(|&q| self.queue_icon(q, now)).collect();
         let soonest = states
@@ -351,7 +321,6 @@ impl App {
         self.update_label(now);
     }
 
-    /// Minute tick (faster while the icon blinks): tray, notifications, daily chores.
     pub fn tick(&mut self) {
         let now = kyiv::now();
         let toasts = self.notifier.tick(&self.plan, &self.cfg, &now);
@@ -361,8 +330,6 @@ impl App {
         self.update_tray_at(&now);
         self.recheck_address(&now);
         self.check_update(&now);
-        // The last ten minutes count down in seconds (and the last five blink): tick every
-        // second then, otherwise once a minute on the minute.
         let close = self.cfg.queues.iter().any(|&q| {
             let st = status(&self.plan, q, &now);
             st.power == Power::On && st.next_off.is_some_and(|(start, _)| start * 60 - now.abs_sec() <= 600)
@@ -384,7 +351,6 @@ impl App {
         self.tray.toast(&self.gfx, &t.title, &t.body, t.icon, dpi);
     }
 
-    /// Notifications are shown one by one, a few seconds apart.
     fn queue_toast(&mut self, t: Toast) {
         self.toasts.push(t);
         if self.toasts.len() == 1 {
@@ -411,7 +377,6 @@ impl App {
         self.refresh_flyout();
     }
 
-    /// Replaces the watched queues.
     pub fn set_queues(&mut self, mut qs: Vec<usize>) {
         qs.sort_unstable();
         qs.dedup();
@@ -423,7 +388,6 @@ impl App {
         self.queues_changed();
     }
 
-    /// A queue was found for the saved address (search or the daily re-check).
     pub fn apply_address_queue(&mut self, q: usize) -> AddrOutcome {
         let outcome = self.cfg.apply_address_queue(q);
         self.cfg.address_checked = kyiv::now().date.iso();
@@ -484,8 +448,6 @@ impl App {
         }
     }
 
-    /// Queues found by address are re-checked once a day: the operator sometimes moves
-    /// streets between queues.
     fn recheck_address(&mut self, now: &Now) {
         let c = &self.cfg;
         if (c.addr_queue.is_none() && !c.addr_pending)
@@ -508,7 +470,6 @@ impl App {
         let Ok(rows) = result else { return };
         let verdict = providers::verdict(&rows, &self.cfg.street, &self.cfg.house);
         if self.cfg.addr_pending {
-            // The search the site turned away went through at last.
             self.cfg.addr_pending = false;
             self.cfg.save();
             if let Verdict::Queue(q) = verdict {
@@ -558,7 +519,6 @@ impl App {
         }
     }
 
-    /// Twice a day: is there a newer version? The answer comes back as `Event::Update`.
     fn check_update(&mut self, now: &Now) {
         if let Some(Upgrade::Ready(_)) = self.upgrade {
             return self.install_update();
@@ -579,13 +539,10 @@ impl App {
             }
             Ok(Some(Found::Manual(version))) => self.offer_update(version),
             Ok(None) => {}
-            // No network yet, or GitHub is down: again in an hour.
             Err(_) => self.next_update = kyiv::now().unix + 3600,
         }
     }
 
-    /// A newer version this copy cannot put in place: one notification per version, and a
-    /// download link in the settings.
     fn offer_update(&mut self, version: String) {
         if self.cfg.update_offered != version {
             self.cfg.update_offered = version.clone();
@@ -601,7 +558,6 @@ impl App {
         self.paint_settings();
     }
 
-    /// Nothing of the app is in use: no panel, settings, menu or fresh notification.
     fn idle(&self) -> bool {
         let mut gti = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
         let menu = unsafe { GetGUIThreadInfo(GetCurrentThreadId(), &mut gti) }.is_ok()
@@ -610,7 +566,6 @@ impl App {
         !menu && !toast && self.toasts.is_empty() && !self.flyout_visible() && self.settings.is_none()
     }
 
-    /// Puts a downloaded version in place and hands over to it, once nothing is in use.
     fn install_update(&mut self) {
         let Some(Upgrade::Ready(u)) = &self.upgrade else { return };
         if !self.idle() {
@@ -728,7 +683,6 @@ impl App {
             WM_LABEL_LAYOUT => self.label_layout(),
             WM_LABEL_CLOCK => self.label_clock(HWND(wp.0 as _), lp.0 as i32),
             WM_POWERBROADCAST => {
-                // Resumed from sleep: the schedule may have changed meanwhile.
                 if wp.0 as u32 == PBT_APMRESUMEAUTOMATIC || wp.0 == 7 {
                     let _ = self.worker.send(Cmd::Refresh);
                     self.tick();
@@ -740,16 +694,13 @@ impl App {
                 if !what.is_null() && unsafe { what.to_string() }.is_ok_and(|s| s == "ImmersiveColorSet") {
                     self.theme_changed();
                 } else {
-                    // Taskbar size or alignment may have changed.
                     self.label_layout();
                 }
             }
             WM_DISPLAYCHANGE | WM_DPICHANGED => self.update_tray(),
             WM_ENDSESSION => self.cfg.save(),
-            // `taskkill` without /F, installers: leave cleanly, without a ghost tray icon.
             WM_CLOSE => self.quit(),
             m if m == self.taskbar_created && m != 0 => {
-                // Explorer restarted: the icon and the taskbar text are gone with it.
                 self.tray.reset();
                 self.drop_labels();
                 self.update_tray();

@@ -1,21 +1,10 @@
-//! Recognises the official outage table published as a PNG image.
-//!
-//! The image is decoded row by row, so only one row of pixels lives in memory. Each pixel
-//! row is split into runs of non-white pixels; a long chain of equally wide, uniformly
-//! coloured runs is a row of table cells. Vertically adjacent pixel rows with the same cells
-//! form a band, and the tall bands are the data rows of the table (header rows contain text,
-//! so they never make tall uniform bands). The light/dark split of cell colours is computed
-//! from the image itself, so a palette tweak on the website does not break recognition.
-
 use crate::kyiv::Date;
 use crate::title::Corner;
 use std::io::Cursor;
 
-/// Data rows of the table, top to bottom; `true` = dark cell (no power).
 #[derive(Debug)]
 pub struct Table {
     pub rows: Vec<Vec<bool>>,
-    /// The day named in the title of the image, if it could be read.
     pub date: Option<Date>,
 }
 
@@ -66,11 +55,9 @@ pub fn recognize(png: &[u8]) -> Result<Table, String> {
         bands.push(Band { y0: s.y, y1: s.y + 1, x0: s.x0, x1: s.x1, pattern, light_labels: s.label_light as u32 });
     }
 
-    // Data rows are the tall bands; short ones are header padding or anti-aliasing seams.
     let max_h = bands.iter().map(|b| b.y1 - b.y0).max().unwrap_or(0);
     let mut rows: Vec<&Band> = bands.iter().filter(|b| b.y1 - b.y0 >= 4 && (b.y1 - b.y0) * 2 >= max_h).collect();
 
-    // All data rows share one cell count; keep the dominant one.
     let mut counts: Vec<(usize, usize)> = Vec::new();
     for b in &rows {
         match counts.iter_mut().find(|(n, _)| *n == b.pattern.len()) {
@@ -81,7 +68,6 @@ pub fn recognize(png: &[u8]) -> Result<Table, String> {
     let cells = counts.iter().max_by_key(|c| c.1).map(|c| c.0).unwrap_or(0);
     rows.retain(|b| b.pattern.len() == cells);
 
-    // Data rows have a light row label on their left; drop anything else if labels exist.
     if rows.iter().any(|b| b.light_labels * 2 >= b.y1 - b.y0) {
         rows.retain(|b| b.light_labels * 2 >= b.y1 - b.y0);
     }
@@ -93,8 +79,6 @@ pub fn recognize(png: &[u8]) -> Result<Table, String> {
     Ok(Table { rows: rows.iter().map(|b| b.pattern.clone()).collect(), date })
 }
 
-/// Two-means split of cell luminances. With a single cluster (a day without outages, or
-/// all-dark) fall back to an absolute mid-grey threshold.
 fn split_threshold(values: impl Iterator<Item = f32>) -> f32 {
     let v: Vec<f32> = values.collect();
     let lo0 = v.iter().copied().fold(f32::MAX, f32::min);
@@ -151,7 +135,6 @@ fn analyze_row(y: u32, rgb: &[u8]) -> Option<RowSig> {
         runs.push((s, x));
     }
 
-    // Longest chain of similar-width runs separated by thin gaps.
     let min_w = (w / 250).max(6);
     let mut best = (0usize, 0usize);
     let mut i = 0;
@@ -203,7 +186,7 @@ fn analyze_row(y: u32, rgb: &[u8]) -> Option<RowSig> {
             })
             .count();
         if close * 100 < (ib - ia) * 90 {
-            return None; // text inside the cell: a header row
+            return None;
         }
         lums.push(lum(mr as u8, mg as u8, mb as u8));
     }
@@ -222,7 +205,6 @@ fn analyze_row(y: u32, rgb: &[u8]) -> Option<RowSig> {
     Some(RowSig { y, x0: chain[0].0 as u32, x1: chain[chain.len() - 1].1 as u32, lum: lums, label_light })
 }
 
-/// Decodes a PNG and calls `f(y, rgb_row)` for every row, compositing alpha over white.
 pub fn decode_rows(png: &[u8], mut f: impl FnMut(u32, &[u8])) -> Result<(), String> {
     let mut dec = png::Decoder::new(Cursor::new(png));
     dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
@@ -295,7 +277,6 @@ mod tests {
     #[test]
     fn rejects_non_table_images() {
         assert!(recognize(b"not a png").is_err());
-        // The app icon has no table in it.
         let mut buf = Vec::new();
         {
             let mut enc = png::Encoder::new(&mut buf, 64, 64);

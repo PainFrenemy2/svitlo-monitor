@@ -1,7 +1,3 @@
-//! Settings window: your queues (pick them or find one by address), notifications, panel
-//! placement, the taskbar text and autostart. Every change applies at once; there is no
-//! "Save" button.
-
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
@@ -37,7 +33,6 @@ const TIMER_ANIM: usize = 1;
 const EDIT_ID: usize = 100;
 const PLACEHOLDERS: [&str; 3] = ["напр. Луцьк", "необов’язково", ""];
 
-/// The hint of field `i`: the settlement field suggests the region's main city.
 fn placeholder(i: usize, region: &str) -> &'static str {
     match (i, region) {
         (0, "lviv") => "напр. Львів",
@@ -72,19 +67,12 @@ pub enum Hit {
 pub enum Lookup {
     Idle,
     Busy,
-    Found {
-        rows: Vec<AddrRow>,
-        verdict: Verdict,
-        outcome: Option<AddrOutcome>,
-    },
-    /// The site lets only browsers in: the search goes on in a browser window.
+    Found { rows: Vec<AddrRow>, verdict: Verdict, outcome: Option<AddrOutcome> },
     Web,
     Blocked,
     Failed(String),
     Invalid(&'static str),
 }
-
-// ---------------------------------------------------------------- layout
 
 const LX: f32 = 24.0;
 const LW: f32 = 400.0;
@@ -127,9 +115,7 @@ pub struct Model<'a> {
     pub monitors: &'a [Monitor],
     pub autostart: bool,
     pub t: f32,
-    /// Snapshot mode: field contents drawn instead of live edit controls.
     pub fields: Option<[&'a str; 3]>,
-    /// A newer version: (version, must be downloaded by hand).
     pub upgrade: Option<(&'a str, bool)>,
 }
 
@@ -149,7 +135,6 @@ pub fn monitor_choice(cfg: &Config, mons: &[Monitor]) -> String {
     }
 }
 
-/// Where the taskbar text is, in the closed dropdown.
 pub fn label_choice(cfg: &Config, mons: &[Monitor]) -> String {
     match &cfg.taskbar_label {
         LabelOn::Off => "Не показувати".into(),
@@ -212,7 +197,6 @@ fn queue_card(ui: &mut Ui<Hit>, m: &Model) {
         ui.chip(r, name, cfg.queues.contains(&qi), Hit::Queue(qi));
     }
 
-    // What the chosen queue means today: immediate feedback for the choice.
     let preview = match cfg.queues.as_slice() {
         [] => "Оберіть підчергу або знайдіть її за адресою нижче".to_string(),
         qs @ [_, _, ..] => {
@@ -271,7 +255,6 @@ fn input_box(ui: &mut Ui<Hit>, r: Rect, i: usize, m: &Model) {
     let focused = m.focus == Some(i);
     ui.stroke(r, 6.0, if focused { p.text3 } else { p.stroke }, 1.0);
     if focused {
-        // Windows 11 style: accent underline on the focused field.
         ui.round(Rect::new(r.x + 1.0, r.b() - 2.5, r.w - 2.0, 2.0), 1.0, p.accent);
     }
     if let Some(fields) = m.fields {
@@ -307,7 +290,6 @@ fn lookup_status(ui: &mut Ui<Hit>, m: &Model, r: Rect) {
                     _ => format!("Знайдено й обрано чергу {}", QUEUES[q]),
                 };
                 if m.cfg.queues.len() > 1 && m.cfg.queues.contains(&q) {
-                    // Found while other queues are watched: offer to keep only this one.
                     ui.icon(glyph::CHECK, Rect::new(r.x, r.y, 16.0, 18.0), 12.0, p.green);
                     ui.text(&text, Rect::new(r.x + 22.0, r.y, r.w - 22.0, 18.0), SMALL, p.green, Align::Start);
                     let label = format!("Стежити лише за {}", QUEUES[q]);
@@ -355,8 +337,6 @@ fn lookup_status(ui: &mut Ui<Hit>, m: &Model, r: Rect) {
     ui.para(&text, tx, r.cy() - th / 2.0, tw, SMALL, if g.is_some() { color } else { p.text3 });
 }
 
-/// Lines of the result list: the rows, or for a search without a street that the rows do
-/// not settle, one line per queue.
 enum ResultList<'a> {
     Rows(&'a [AddrRow]),
     Groups(Vec<QueueGroup>),
@@ -376,15 +356,12 @@ fn result_list<'a>(lookup: &'a Lookup, street: &str) -> Option<ResultList<'a>> {
     if rows.is_empty() {
         None
     } else if street.trim().is_empty() {
-        // A place alone: its streets, gathered by queue.
         Some(ResultList::Groups(providers::by_queue(rows)))
     } else {
         Some(ResultList::Rows(rows))
     }
 }
 
-/// A group's line: one house is named with its number; otherwise as many streets as fit,
-/// then how many more.
 fn group_text(ui: &Ui<Hit>, g: &QueueGroup, lookup: &Lookup, width: f32) -> String {
     if let (1, Lookup::Found { rows, .. }) = (g.rows, lookup)
         && let Some(row) = rows.get(g.first)
@@ -402,7 +379,6 @@ fn group_text(ui: &Ui<Hit>, g: &QueueGroup, lookup: &Lookup, width: f32) -> Stri
     (1..=g.places.len()).rev().map(line).find(|t| ui.measure(t, SMALL).0 <= width).unwrap_or_else(|| line(1))
 }
 
-/// The queue badge at the end of a result line.
 fn queue_badge(ui: &mut Ui<Hit>, r: Rect, queue: Option<usize>, selected: bool) {
     let p = ui.p;
     let badge = Rect::new(r.r() - 52.0, r.y + 3.0, 44.0, r.h - 6.0);
@@ -446,7 +422,6 @@ fn lookup_results(ui: &mut Ui<Hit>, m: &Model) {
     }
     match m.lookup {
         Lookup::Found { rows, .. } if !rows.is_empty() => {
-            // One street: list just the houses; several: show where each row is.
             let one_place = rows.iter().all(|r| r.city == rows[0].city && r.street == rows[0].street);
             let first = m.scroll.min(rows.len().saturating_sub(VISIBLE_ROWS));
             for (k, (i, row)) in rows.iter().enumerate().skip(first).take(VISIBLE_ROWS).enumerate() {
@@ -481,7 +456,6 @@ fn lookup_results(ui: &mut Ui<Hit>, m: &Model) {
                 queue_badge(ui, r, row.queue, selected);
             }
             if rows.len() > VISIBLE_ROWS {
-                // Scroll indicator.
                 let track = Rect::new(area.r() + 9.0, area.y, 3.0, area.h - 3.0);
                 let frac = VISIBLE_ROWS as f32 / rows.len() as f32;
                 let pos = first as f32 / (rows.len() - VISIBLE_ROWS) as f32;
@@ -584,8 +558,6 @@ fn about(ui: &mut Ui<Hit>, m: &Model) {
     };
     ui.link(RX + 10.0 + w1 + 22.0, y + 46.0, 26.0, label, Some(glyph::OPEN), hit, false);
 }
-
-// ---------------------------------------------------------------- window
 
 pub struct Settings {
     pub s: Surface<Hit>,
@@ -780,7 +752,6 @@ impl App {
         }
     }
 
-    /// Palette changed: recolour the native parts too.
     pub fn settings_theme_changed(&mut self) {
         let pal = self.pal;
         if let Some(s) = self.settings.as_mut() {
@@ -817,7 +788,6 @@ impl App {
             SetTimer(Some(s.s.hwnd), TIMER_ANIM, 33, None);
         }
         s.s.invalidate();
-        // Another address: its queue will be added next to the old address's queue.
         let same = |a: &str, b: &str| a.trim().to_lowercase() == b.trim().to_lowercase();
         if !(same(&city, &self.cfg.city) && same(&street, &self.cfg.street) && same(&house, &self.cfg.house)) {
             self.cfg.addr_queue = None;
@@ -829,12 +799,10 @@ impl App {
         let _ = self.worker.send(Cmd::Lookup { id: self.lookup_seq, city, street });
     }
 
-    /// Result of an address search started from the settings window.
     pub fn lookup_done(&mut self, id: u32, result: Result<Vec<AddrRow>, LookupError>) {
         if self.settings.as_ref().is_none_or(|s| s.lookup_id != id) {
             return;
         }
-        // A search that did not get through is retried in the background, from tomorrow.
         self.cfg.addr_pending = result.is_err();
         if self.cfg.addr_pending {
             self.cfg.address_checked = crate::kyiv::now().date.iso();
@@ -849,7 +817,6 @@ impl App {
                 };
                 Lookup::Found { rows, verdict: v, outcome }
             }
-            // The site lets only browsers in: the search goes on in one, on its page.
             Err(LookupError::Blocked) => match self.settings.as_ref().map(|s| s.s.hwnd) {
                 Some(owner) if self.web_search(id, owner) => Lookup::Web,
                 _ => Lookup::Blocked,
@@ -862,7 +829,6 @@ impl App {
         }
     }
 
-    /// The browser window of search `id` closed without an answer.
     pub fn web_ended(&mut self, id: u32) {
         if let Some(s) = self.settings.as_mut().filter(|s| s.lookup_id == id && matches!(s.lookup, Lookup::Web)) {
             s.lookup = Lookup::Blocked;
@@ -927,7 +893,6 @@ impl App {
                     _ => None,
                 };
                 if let Some(q) = q {
-                    // The user points at their address's row.
                     let outcome = self.apply_address_queue(q);
                     if let Some(Lookup::Found { outcome: o, verdict, .. }) =
                         self.settings.as_mut().map(|s| &mut s.lookup)
@@ -1003,8 +968,6 @@ impl App {
             }
             Hit::ShowWhere => self.show_flyout(None, true),
             Hit::Label => {
-                // Every monitor, marked where Windows shows no taskbar; the main one is
-                // "next to the tray" whichever monitor that is.
                 let mons = sys::monitors();
                 let bars = crate::label::taskbars();
                 let mut items = Vec::new();
@@ -1177,7 +1140,6 @@ impl App {
                 s.s.invalidate();
             }
             WM_ACTIVATE => {
-                // Autostart can be changed elsewhere (Task Manager); re-read on focus.
                 let s = self.settings.as_mut()?;
                 s.autostart = sys::autostart_enabled();
                 s.s.invalidate();
@@ -1207,12 +1169,7 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     }
 }
 
-/// Edit controls: Enter searches, Tab cycles fields, Esc closes, and a hint is drawn
-/// while a field is empty.
-/// Draws the grey hint inside an empty edit field.
 fn draw_placeholder(hwnd: HWND, placeholder: &str, color: COLORREF) {
-    // DrawTextW reads the string even when told it is empty, and an empty Vec points nowhere: an empty
-    // placeholder crashed 1.3.0 inside USER32 whenever the house field was empty.
     if placeholder.is_empty() {
         return;
     }
@@ -1274,8 +1231,6 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 mod tests {
     use super::*;
 
-    /// 1.3.0 crashed inside USER32 whenever the house field was empty, because its hint was empty. Every hint,
-    /// and an empty one, goes through the real DrawTextW here, on an edit control that is never shown.
     #[test]
     fn hints_draw_in_empty_fields() {
         unsafe {

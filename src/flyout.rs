@@ -1,6 +1,3 @@
-//! The panel that opens from the tray icon: current state with a countdown, today's and
-//! tomorrow's outages on a timeline, and an overview of all queues.
-
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
@@ -49,7 +46,6 @@ pub enum View {
 
 pub struct Model<'a> {
     pub plan: &'a Plan,
-    /// Watched queues.
     pub queues: &'a [usize],
     pub region: &'static Region,
     pub now: Now,
@@ -57,13 +53,9 @@ pub struct Model<'a> {
     pub view: View,
     pub day: usize,
     pub warn_min: u32,
-    /// Seconds, for animations.
     pub t: f32,
-    /// Fewer details, so that the panel fits a short screen.
     pub compact: bool,
 }
-
-// ====================================================================== drawing
 
 pub fn paint(ui: &mut Ui<Hit>, m: &Model) -> f32 {
     ui.fill(Rect::new(0.0, 0.0, W, 4000.0), ui.p.bg);
@@ -132,7 +124,6 @@ struct HeroText {
     big: String,
     big_color: Color,
     sub: String,
-    /// Progress of the current state: fraction, left label, right label.
     bar: Option<(f32, String, String)>,
 }
 
@@ -140,12 +131,10 @@ fn hero_text(m: &Model, q: usize, p: &Palette) -> HeroText {
     let st = status(m.plan, q, &m.now);
     let now_s = m.now.abs_sec();
     let today = m.now.date;
-    // "о 18:30" today, "завтра о 08:30" on another day.
     let at = |min: i64| {
         let s = fmt::when(min, today);
         if min.div_euclid(1440) == today.days() || s == "24:00" { format!("о {s}") } else { s }
     };
-    // An end time next to its start: bare clock time when on the same day.
     let end_of = |start: i64, end: i64| {
         if start.div_euclid(1440) == (end - 1).div_euclid(1440) {
             fmt::hm((end - start.div_euclid(1440) * 1440) as u32)
@@ -232,7 +221,6 @@ fn hero(ui: &mut Ui<Hit>, m: &Model, q: usize, y0: f32) -> f32 {
     let h = if ht.bar.is_some() { 176.0 } else { 140.0 };
     ui.card(Rect::new(x, y0, w, h));
 
-    // Status pill.
     let cx = x + 16.0;
     let (tw, _) = ui.measure(ht.title, SMALL.semibold());
     let pill = Rect::new(cx, y0 + 16.0, tw + 32.0, 26.0);
@@ -261,13 +249,11 @@ fn hero(ui: &mut Ui<Hit>, m: &Model, q: usize, y0: f32) -> f32 {
     y0 + h
 }
 
-/// Day timeline with outages; returns its bottom.
 fn timeline(ui: &mut Ui<Hit>, r: Rect, mask: u64, now_min: Option<u32>, hit: Hit) -> Option<(f32, u32)> {
     let p = ui.p;
     ui.zone(r.inset(0.0, -6.0), hit);
     ui.round(r, 6.0, p.track);
     let x_of = |min: u32| r.x + r.w * min as f32 / 1440.0;
-    // Hour grid every 6 hours, under the outages.
     for hh in [6u32, 12, 18] {
         let x = x_of(hh * 60);
         ui.line(x, r.y + 1.0, x, r.b() - 1.0, p.bg.alpha(0.55), 1.0);
@@ -278,12 +264,10 @@ fn timeline(ui: &mut Ui<Hit>, r: Rect, mask: u64, now_min: Option<u32>, hit: Hit
     }
     if let Some(nm) = now_min {
         let x = x_of(nm);
-        // Dim the past.
         ui.round(Rect::new(r.x, r.y, (x - r.x).max(0.0), r.h), 6.0, p.bg.alpha(0.42));
         ui.line(x, r.y - 4.0, x, r.b() + 4.0, p.text, 2.0);
         ui.circle(x, r.y - 4.0, 3.0, p.text);
     }
-    // Hover read-out position.
     match ui.mouse {
         Some((mx, my)) if ui.hover == Some(hit) && r.inset(0.0, -6.0).contains(mx, my) => {
             let min = (((mx - r.x) / r.w) * 1440.0).clamp(0.0, 1439.0) as u32;
@@ -372,7 +356,6 @@ fn day_section(ui: &mut Ui<Hit>, m: &Model, q: usize, di: usize, y0: f32) -> f32
     let hover = timeline(ui, r, mask, now_min, Hit::Timeline(di));
     axis(ui, r, r.b() + 4.0);
 
-    // Interval chips, two per row.
     let iv = intervals(mask);
     let mut y = r.b() + 24.0;
     if iv.is_empty() {
@@ -418,8 +401,6 @@ fn tone_color(t: Tone, p: &Palette) -> Color {
     }
 }
 
-/// Several queues: one row per queue with its state in words, most urgent colours first
-/// to catch the eye.
 fn queue_cards(ui: &mut Ui<Hit>, m: &Model, qs: &[usize], y0: f32) -> f32 {
     let p = ui.p;
     let compact = m.compact || qs.len() > 3;
@@ -449,7 +430,6 @@ fn queue_cards(ui: &mut Ui<Hit>, m: &Model, qs: &[usize], y0: f32) -> f32 {
     r.b()
 }
 
-/// Several queues: one day of all of them on a shared time axis, then the exact hours.
 fn queues_day(ui: &mut Ui<Hit>, m: &Model, qs: &[usize], di: usize, y0: f32) -> f32 {
     let p = ui.p;
     let date = m.now.date.add_days(di as i64);
@@ -507,7 +487,6 @@ fn queues_day(ui: &mut Ui<Hit>, m: &Model, qs: &[usize], di: usize, y0: f32) -> 
     }
     axis(ui, Rect::new(gx, 0.0, gw, 0.0), bottom + 5.0);
     if m.compact || qs.len() > 3 {
-        // The timeline alone, so the panel still fits on the screen.
         return bottom + 20.0;
     }
     let mut yy = bottom + 26.0;
@@ -679,22 +658,17 @@ fn footer(ui: &mut Ui<Hit>, m: &Model, y0: f32) -> f32 {
     y + h
 }
 
-// ====================================================================== window
-
 pub struct Flyout {
     pub s: Surface<Hit>,
     pub view: View,
     pub day: usize,
     pub height: f32,
-    /// Shown without activation to preview where the panel opens.
     pub preview: bool,
-    /// Grows upwards (taskbar at the bottom) or downwards.
     pub grow_up: bool,
     pub work: RECT,
     pub compact: bool,
 }
 
-/// Where the panel goes: a corner of the work area next to the taskbar.
 pub fn place(work: RECT, full: RECT, w: i32, h: i32, dpi: u32) -> (i32, i32, bool) {
     let m = (12 * dpi / 96) as i32;
     let h = h.min(work.bottom - work.top - 2 * m);
@@ -724,8 +698,6 @@ impl App {
         }
     }
 
-    /// Height in DIPs the panel needs right now, and whether it has to be compact to fit
-    /// into `max` DIPs.
     fn flyout_fit(&self, max: f32) -> (f32, bool) {
         let mut m = self.flyout_model(crate::kyiv::now());
         let height = |m: &Model| paint(&mut Ui::new(None, &self.gfx, self.pal), m).ceil();
@@ -742,7 +714,6 @@ impl App {
         self.flyout.as_ref().is_some_and(|f| unsafe { IsWindowVisible(f.s.hwnd) }.as_bool())
     }
 
-    /// Opens the panel on the configured monitor (or where the tray was clicked).
     pub fn show_flyout(&mut self, anchor: Option<POINT>, preview: bool) {
         if let Some(old) = self.flyout.take() {
             unsafe {
@@ -756,7 +727,6 @@ impl App {
         let handle = match (chosen, anchor) {
             (Some(m), _) => m.handle,
             (None, Some(pt)) => sys::monitor_at(pt),
-            // No click to go by: the monitor the user is working on.
             (None, None) => {
                 let mut pt = POINT::default();
                 unsafe {
@@ -813,7 +783,6 @@ impl App {
         }
     }
 
-    /// Hides at once; the window is destroyed from the message loop.
     pub fn hide_flyout(&mut self) {
         if let Some(f) = self.flyout.as_ref() {
             unsafe {
@@ -833,7 +802,6 @@ impl App {
         }
     }
 
-    /// Something the panel shows has changed.
     pub fn refresh_flyout(&mut self) {
         let Some(f) = self.flyout.as_ref() else { return };
         if !unsafe { IsWindowVisible(f.s.hwnd) }.as_bool() {

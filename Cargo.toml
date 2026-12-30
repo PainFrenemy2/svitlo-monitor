@@ -17,7 +17,6 @@ path = "src/main.rs"
 [dependencies]
 png = "0.18.1"
 windows-numerics = "0.101"
-# The COM macros of the browser search (`#[interface]`, `#[implement]`) expand to it.
 windows-core = "0.101"
 
 [dependencies.windows]

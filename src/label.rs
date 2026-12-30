@@ -1,12 +1,3 @@
-//! State in words on the taskbar, right before the notification area: "Світло до 18:30 /
-//! ще 1 год 42 хв" next to a small house whose window is lit while there is power. The
-//! plate under it turns orange before an outage and red during one, so it is noticed
-//! without opening anything. With several queues every queue gets its own short line.
-//!
-//! The text lives in a small layered child window of Explorer's taskbar. Being part of the
-//! taskbar, it hides with it for full-screen games and slides with an auto-hiding taskbar;
-//! per-pixel alpha lets the taskbar's own material show through.
-
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -42,24 +33,15 @@ use crate::theme::Color;
 
 pub const CLASS: PCWSTR = w!("SvitloMonitorLabel");
 
-/// An outage this close turns the label red and makes it blink with the tray icon.
 pub const ALERT_SECS: i64 = 5 * 60;
-/// Lines that fit next to each other (two columns of two); the rest are counted.
 pub const MAX_LINES: usize = 4;
-
-// ====================================================================== what it says
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tone {
-    /// Power on and no outage within the warning time.
     Calm,
-    /// An outage starts within the warning time.
     Soon,
-    /// An outage starts within five minutes.
     Alert,
-    /// No power now.
     Off,
-    /// No queue, no data yet.
     Muted,
 }
 
@@ -67,18 +49,14 @@ pub enum Tone {
 pub struct Line {
     pub queue: Option<usize>,
     pub tone: Tone,
-    /// One queue: the first line ("Світло до 18:30") ...
     pub title: String,
-    /// ... and the second ("ще 1 год 42 хв").
     pub detail: String,
-    /// Several queues: a short phrase after the queue number ("світло до 18:30").
     pub short: String,
 }
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Content {
     pub lines: Vec<Line>,
-    /// Watched queues that did not fit.
     pub more: usize,
 }
 
@@ -88,7 +66,6 @@ impl Content {
     }
 }
 
-/// Clock time of an absolute minute: "18:30", "завтра 08:30", "16 грудня 08:30".
 fn at(min: i64, today: Date) -> String {
     let day = min.div_euclid(1440);
     let m = min.rem_euclid(1440) as u32;
@@ -103,7 +80,6 @@ fn at(min: i64, today: Date) -> String {
     }
 }
 
-/// The state of one queue in words.
 pub fn describe(plan: &Plan, q: usize, now: &Now, warn_min: u32) -> Line {
     let st = status(plan, q, now);
     let now_s = now.abs_sec();
@@ -153,8 +129,6 @@ fn muted(detail: &str) -> Line {
     Line { queue: None, tone: Tone::Muted, title: "Світло".into(), detail: detail.into(), short: detail.into() }
 }
 
-/// What the label shows for the watched queues: only those with an outage now or ahead.
-/// With no outage anywhere it shows nothing and the label hides.
 pub fn content(plan: &Plan, queues: &[usize], now: &Now, warn_min: u32, loading: bool) -> Content {
     let lines = if queues.is_empty() {
         vec![muted("оберіть свою чергу")]
@@ -178,14 +152,10 @@ pub fn content(plan: &Plan, queues: &[usize], now: &Now, warn_min: u32, loading:
     c
 }
 
-/// "ще 2 черги", "ще 5 черг".
 fn more_text(n: usize) -> String {
     format!("ще {}", fmt::count(n, "чергу", "черги", "черг"))
 }
 
-// ====================================================================== drawing
-
-/// Colours that read on the taskbar (dark or light), independent of the app theme.
 struct Ink {
     text: Color,
     text2: Color,
@@ -219,8 +189,6 @@ fn ink(light: bool) -> Ink {
     }
 }
 
-/// The plate under the text: quiet glass while all is well, orange before an outage, red
-/// without power; `blink` alternates red and orange in the last minutes.
 fn plate(tone: Tone, light: bool, blink: bool) -> Color {
     let orange = Color::hex(0xFF9F0A).alpha(if light { 0.24 } else { 0.28 });
     let red = Color::hex(0xFF453A).alpha(if light { 0.20 } else { 0.30 });
@@ -234,19 +202,15 @@ fn plate(tone: Tone, light: bool, blink: bool) -> Color {
     }
 }
 
-/// Light in the window of the house; `None`: the window is dark.
 fn window_light(tone: Tone, blink: bool) -> Option<Color> {
     match tone {
         Tone::Calm => Some(Color::hex(0xFFC83D)),
         Tone::Soon => Some(Color::hex(0xFFA51F)),
-        // The last minutes: the light flickers.
         Tone::Alert => (!blink).then_some(Color::hex(0xFFA51F)),
         Tone::Off | Tone::Muted => None,
     }
 }
 
-/// A plate with, while the window is lit, its warm light spilling over it from the house
-/// window at `glow` (x, y, reach).
 #[allow(clippy::too_many_arguments)]
 fn plate_at(c: &Canvas, r: Rect, radius: f32, tone: Tone, light: bool, blink: bool, glow: (f32, f32, f32)) {
     c.round(r, radius, plate(tone, light, blink));
@@ -260,21 +224,17 @@ fn plate_at(c: &Canvas, r: Rect, radius: f32, tone: Tone, light: bool, blink: bo
     }
 }
 
-/// A house of `s` DIPs at (`x`, `y`) in the colour of the text, its window lit while
-/// there is power and dark without it.
 fn house(c: &Canvas, tone: Tone, x: f32, y: f32, s: f32, i: &Ink, blink: bool) {
     use windows::core::Interface;
     let Ok((g, win)) = c.g.house(x, y, s) else { return };
     if let Ok(g) = g.cast() {
         c.geometry(&g, if tone == Tone::Muted { i.muted } else { i.text });
     }
-    // Unlit, the window is night glass: dark on a white house and on a black one.
     let night = Color::hex(0x26324A).alpha(if tone == Tone::Muted { 0.6 } else { 1.0 });
     let pad = s / 24.0 * 1.1;
     c.fill(win.inset(pad, pad), window_light(tone, blink).unwrap_or(night));
 }
 
-/// Where the light of a house at (`x`, `y`) of side `s` comes from.
 fn lamp_at(x: f32, y: f32, s: f32) -> (f32, f32) {
     (x + s / 2.0, y + s * 0.65)
 }
@@ -295,8 +255,6 @@ const BIG_HOUSE: f32 = 22.0;
 const SMALL_HOUSE: f32 = 15.0;
 const ROW: f32 = 19.0;
 
-/// Lays out and (with a canvas) draws the label at (`ox`, `oy`) for a taskbar `h` DIPs
-/// tall. Returns the width it needs.
 #[allow(clippy::too_many_arguments)]
 pub fn draw(
     c: Option<&Canvas>,
@@ -320,7 +278,6 @@ pub fn draw(
     let pill_h = (h - 8.0).clamp(20.0, 40.0);
     let pill_y = (h - pill_h) / 2.0;
 
-    // One queue (or a message): a house and two lines, like the clock next to it.
     if content.lines.len() == 1 && content.more == 0 {
         let l = &content.lines[0];
         let (w1, _) = g.measure(&l.title, T1);
@@ -349,7 +306,6 @@ pub fn draw(
         return w;
     }
 
-    // Several queues: one short line each, two lines per column.
     enum Item<'a> {
         Queue(&'a Line),
         More(String),
@@ -412,19 +368,13 @@ pub fn draw(
     w
 }
 
-// ====================================================================== taskbars
-
-/// A taskbar the text can go on.
 #[derive(Clone, Debug)]
 pub struct Taskbar {
     pub hwnd: HWND,
-    /// GDI device name of its monitor, e.g. `\\.\DISPLAY2`.
     pub device: String,
-    /// The main taskbar, the one with the tray.
     pub main: bool,
 }
 
-/// Visible taskbars, the main one first.
 pub fn taskbars() -> Vec<Taskbar> {
     let mut out = Vec::new();
     let mut add = |hwnd: HWND, main: bool| {
@@ -446,8 +396,6 @@ pub fn taskbars() -> Vec<Taskbar> {
     out
 }
 
-/// Taskbars that show the text under the setting `on`. A chosen monitor that is gone (or
-/// has no taskbar) falls back to the main taskbar, so the text does not silently vanish.
 pub fn targets<'a>(on: &LabelOn, bars: &'a [Taskbar]) -> Vec<&'a Taskbar> {
     let main = || bars.iter().filter(|b| b.main).collect::<Vec<_>>();
     match on {
@@ -461,17 +409,9 @@ pub fn targets<'a>(on: &LabelOn, bars: &'a [Taskbar]) -> Vec<&'a Taskbar> {
     }
 }
 
-// ====================================================================== window
-
-/// Where on its taskbar the text goes.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Anchor {
-    /// The main taskbar: just left of the notification area, a window of its own whose
-    /// edge follows the tray icons.
     Tray(HWND),
-    /// Another monitor's taskbar: just left of its clock. Windows 11 draws that clock
-    /// inside the taskbar, so UI Automation tells where it starts, in pixels from the
-    /// taskbar's right edge; `None` until known.
     Clock(Option<i32>),
 }
 
@@ -482,20 +422,14 @@ pub struct Label {
     hooks: Vec<HWINEVENTHOOK>,
     hover: bool,
     tracking: bool,
-    /// Destroyed from outside: Explorer restarted.
     dead: bool,
     content: Option<Content>,
     blink: bool,
-    /// What is on screen: content, hover, blink, light taskbar, DPI, height.
     drawn: Option<(Content, bool, bool, bool, u32, i32)>,
     size: (i32, i32),
-    /// Where the label was last put, in taskbar client coordinates.
     placed: Option<RECT>,
-    /// A re-layout is already posted.
     pending: bool,
-    /// Moves in the current ten seconds: a guard against fighting Explorer over the z-order.
     burst: (u64, u32),
-    /// The last question about the clock: when (ms) and the taskbar's size then.
     asked: Option<(u64, (i32, i32))>,
 }
 
@@ -512,8 +446,6 @@ impl Drop for Label {
     }
 }
 
-/// Explorer moved or re-stacked something on a taskbar: the labels follow on the next turn
-/// of the message loop (several events in a row cost one update).
 unsafe extern "system" fn on_taskbar_event(
     _: HWINEVENTHOOK,
     _: u32,
@@ -607,7 +539,6 @@ impl Label {
         }
     }
 
-    /// The window is still there, on a live taskbar.
     pub fn alive(&self) -> bool {
         let live = |h: HWND| unsafe { IsWindow(Some(h)).as_bool() };
         !self.dead
@@ -628,8 +559,6 @@ impl Label {
         (r.right - r.left, r.bottom - r.top)
     }
 
-    /// Time to look for the clock again: at first, when the taskbar changed size, and every
-    /// half a minute anyway (between those the finder watches the clock it found).
     pub fn needs_clock(&self, tick: u64) -> bool {
         self.on_clock()
             && match self.asked {
@@ -642,8 +571,6 @@ impl Label {
         self.asked = Some((tick, self.bar_size()));
     }
 
-    /// The clock starts `gap` pixels left of the taskbar's right edge; zero or less: not
-    /// found (Windows 10, a hidden clock), so room is left for a clock of the usual size.
     pub fn set_clock(&mut self, gap: i32) {
         if self.on_clock() {
             let k = unsafe { GetDpiForWindow(self.taskbar) }.max(96) as f32 / 96.0;
@@ -657,11 +584,9 @@ impl Label {
         self.refresh(g);
     }
 
-    /// Redraws if anything visible changed and keeps the label next to the tray or clock.
     pub fn refresh(&mut self, g: &Gfx) {
         let Some(content) = self.content.clone() else { return };
         if content.lines.is_empty() {
-            // Nothing to say: no outage now or ahead.
             if self.placed.take().is_some() {
                 unsafe {
                     let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -676,7 +601,6 @@ impl Label {
             Anchor::Clock(gap) => gap.map(|g| tr.right - g),
         };
         let Some(edge) = edge.filter(|_| tw > th) else {
-            // A vertical taskbar has no room for text; the clock may not be found yet.
             if self.placed.take().is_some() {
                 unsafe {
                     let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -702,7 +626,6 @@ impl Label {
             let _ = ScreenToClient(self.taskbar, &mut pt);
         }
         let want = RECT { left: pt.x, top: pt.y, right: pt.x + w, bottom: pt.y + h };
-        // Explorer draws the whole taskbar in one child window; the label must stay above it.
         let on_top = unsafe { GetWindow(self.hwnd, GW_HWNDPREV) }.is_err();
         if self.placed == Some(want) && on_top {
             return;
@@ -713,7 +636,6 @@ impl Label {
         }
         self.burst.1 += 1;
         if self.burst.1 > 30 {
-            // Something keeps moving it back: try again with the next tick, not in a loop.
             return;
         }
         let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER;
@@ -732,7 +654,6 @@ impl Label {
         {
             let c = Canvas::new(&off.rt, g)?;
             unsafe { off.rt.BeginDraw() };
-            // Almost transparent instead of fully: fully transparent pixels let clicks through.
             c.clear(Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 / 255.0 });
             draw(Some(&c), g, content, 0.0, 0.0, h, light, self.hover, blink);
             unsafe { off.rt.EndDraw(None, None)? };
@@ -795,30 +716,17 @@ impl Label {
         }
     }
 
-    /// Screen point above the middle of the label: where the panel is anchored.
     fn panel_anchor(&self) -> POINT {
         let r = rect_of(self.hwnd);
         POINT { x: (r.left + r.right) / 2, y: r.top }
     }
 }
 
-// ====================================================================== the clock elsewhere
-
-/// Finds the clock on the taskbars of other monitors, on a thread of its own: UI
-/// Automation must not be called from a thread that owns windows of the UI it reads, and
-/// the labels are part of the taskbar. The thread lives while such labels exist.
-///
-/// A clock once found is watched: the notification bell that comes and goes right of it
-/// (do not disturb turns on with a game, a notification arrives) pushes it aside, so its
-/// position is read again every second. That is one small call; the full search walks
-/// the taskbar and runs only when asked.
 pub struct ClockFinder {
     tx: Sender<isize>,
 }
 
-/// How often a found clock is looked at.
 const WATCH_EVERY: Duration = Duration::from_millis(1000);
-/// A clock nobody asked about for this long has no label any more: it is let go.
 const WATCH_FOR: Duration = Duration::from_secs(90);
 
 struct Watch {
@@ -863,8 +771,6 @@ impl ClockFinder {
                                     let bar = HWND(w.bar as _);
                                     let gap = match clock_left(&w.clock) {
                                         Some(left) => rect_of(bar).right - left,
-                                        // Gone (Explorer restarted, the clock was rebuilt):
-                                        // the new one is looked for right away.
                                         None => match find_clock(&uia, bar) {
                                             Some((clock, gap)) => {
                                                 w.clock = clock;
@@ -895,15 +801,11 @@ impl ClockFinder {
     }
 }
 
-/// The left edge of a found clock, now; `None` when it is no longer on screen.
 unsafe fn clock_left(clock: &IUIAutomationElement) -> Option<i32> {
     let b = unsafe { clock.CurrentBoundingRectangle() }.ok()?;
     (b.right > b.left).then_some(b.left)
 }
 
-/// The leftmost of the clock and the bell on a taskbar, and its distance in pixels from
-/// the taskbar's right edge. On Windows 11 both are buttons with the automation id
-/// `SystemTrayIcon`; one round trip fetches them with their positions.
 unsafe fn find_clock(uia: &IUIAutomation, bar: HWND) -> Option<(IUIAutomationElement, i32)> {
     unsafe {
         let r = rect_of(bar);
@@ -923,15 +825,10 @@ unsafe fn find_clock(uia: &IUIAutomation, bar: HWND) -> Option<(IUIAutomationEle
     }
 }
 
-// ====================================================================== app glue
-
 impl App {
-    /// Shows, refreshes or removes the taskbar text, following the settings.
     pub fn update_label(&mut self, now: &Now) {
         let bars = taskbars();
         let want = targets(&self.cfg.taskbar_label, &bars);
-        // Labels on taskbars that are gone or no longer chosen go. They are taken out of the
-        // list before being dropped: destroying a window sends messages that look for them.
         let (keep, gone): (Vec<Label>, Vec<Label>) = std::mem::take(&mut self.labels)
             .into_iter()
             .partition(|l| l.alive() && want.iter().any(|b| b.hwnd == l.taskbar));
@@ -957,7 +854,6 @@ impl App {
         self.ask_clocks();
     }
 
-    /// Asks where the clock is on the taskbars that need it.
     fn ask_clocks(&mut self) {
         let Some(finder) = self.clock.as_ref() else { return };
         let tick = unsafe { GetTickCount64() };
@@ -967,13 +863,11 @@ impl App {
         }
     }
 
-    /// Removes the taskbar text everywhere (taken out first, see `update_label`).
     pub fn drop_labels(&mut self) {
         drop(std::mem::take(&mut self.labels));
         self.clock = None;
     }
 
-    /// A taskbar was rearranged (icons added, DPI, size): the labels move along.
     pub fn label_layout(&mut self) {
         let mut lost = false;
         for l in &mut self.labels {
@@ -990,7 +884,6 @@ impl App {
         }
     }
 
-    /// UI Automation found the clock of a taskbar `gap` pixels from its right edge.
     pub fn label_clock(&mut self, taskbar: HWND, gap: i32) {
         if let Some(l) = self.labels.iter_mut().find(|l| l.taskbar == taskbar) {
             l.set_clock(gap);
@@ -1026,7 +919,6 @@ impl App {
                 l.hover = false;
                 l.refresh(&self.gfx);
             }
-            // Clicks must not activate the taskbar, or the panel would close at once.
             WM_MOUSEACTIVATE => return Some(LRESULT(MA_NOACTIVATE as isize)),
             WM_LBUTTONUP => {
                 let pt = self.labels[i].panel_anchor();
@@ -1066,7 +958,6 @@ mod tests {
     use crate::schedule::DayPlan;
 
     fn plan(d: Date) -> Plan {
-        // Queue 3.1 (index 4): 11:30–15:00 and 18:30–22:00 today, 08:30–12:00 tomorrow.
         let mut today = vec![0u64; 12];
         today[4] = (23..=29).chain(37..=43).fold(0, |m, s| m | 1 << s);
         let mut tomorrow = vec![0u64; 12];
@@ -1097,7 +988,6 @@ mod tests {
         let l = describe(&p, 4, &Now::at(d, 19, 42), 30);
         assert_eq!((l.tone, l.title.as_str(), l.detail.as_str()), (Tone::Off, "Без світла до 22:00", "ще 2 год 18 хв"));
 
-        // After the last outage of the day the next one is tomorrow.
         let l = describe(&p, 4, &Now::at(d, 23, 15), 30);
         assert_eq!((l.title.as_str(), l.detail.as_str()), ("Світло до завтра 08:30", "ще 9 год 15 хв"));
 
@@ -1105,8 +995,6 @@ mod tests {
         assert_eq!((l.title.as_str(), l.detail.as_str()), ("Світло є", "вимкнень у графіку немає"));
     }
 
-    /// The label speaks only of outages: queues without one now or ahead are left out, and
-    /// with none at all it says nothing (and hides).
     #[test]
     fn says_nothing_without_outages() {
         let d = Date::new(2026, 12, 14);
@@ -1115,9 +1003,7 @@ mod tests {
         let queues = |c: &Content| c.lines.iter().map(|l| l.queue).collect::<Vec<_>>();
         assert_eq!(queues(&content(&p, &[0, 4], &now, 30, false)), [Some(4)]);
         assert!(content(&p, &[0], &now, 30, false).lines.is_empty());
-        // After tomorrow's last outage nothing is ahead for 3.1 either.
         assert!(content(&p, &[4], &Now::at(d.add_days(1), 12, 30), 30, false).lines.is_empty());
-        // Not knowing is not "no outages": those hints stay.
         assert_eq!(content(&p, &[], &now, 30, false).lines[0].detail, "оберіть свою чергу");
         assert_eq!(content(&Plan::default(), &[4], &now, 30, false).lines[0].detail, "немає даних");
     }
@@ -1125,7 +1011,6 @@ mod tests {
     #[test]
     fn counts_what_does_not_fit() {
         let d = Date::new(2026, 12, 14);
-        // Every queue is cut off in the evening.
         let evening = (37..=43).fold(0u64, |m, s| m | 1 << s);
         let all = Plan { days: vec![DayPlan { date: d, off: vec![evening; 12] }], ..Default::default() };
         let c = content(&all, &[4, 0, 1, 2, 3, 5], &Now::at(d, 12, 0), 30, false);
@@ -1144,11 +1029,9 @@ mod tests {
         assert_eq!(hwnds(LabelOn::Monitor(r"\\.\display2".into())), [2]);
         assert_eq!(hwnds(LabelOn::All), [1, 2]);
         assert!(hwnds(LabelOn::Off).is_empty());
-        // A monitor that is gone falls back to the main taskbar.
         assert_eq!(hwnds(LabelOn::Monitor(r"\\.\DISPLAY3".into())), [1]);
     }
 
-    /// Reads the real taskbars of this PC through UI Automation; opens no windows.
     #[test]
     #[ignore]
     fn finds_the_clock_on_other_taskbars() {
@@ -1161,7 +1044,6 @@ mod tests {
                 let search = t.elapsed();
                 let r = rect_of(bar.hwnd);
                 let (clock, gap) = found.expect("clock");
-                // The watch: the same element read again, many times, to see what it costs.
                 let t = std::time::Instant::now();
                 for _ in 0..20 {
                     assert_eq!(clock_left(&clock).map(|l| r.right - l), Some(gap));
