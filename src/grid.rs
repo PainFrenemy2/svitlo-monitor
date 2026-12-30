@@ -75,7 +75,7 @@ pub fn recognize(png: &[u8]) -> Result<Table, String> {
     if rows.is_empty() {
         return Err("рядки таблиці не знайдено".into());
     }
-    let date = corner.and_then(|c| c.date());
+    let date = corner.and_then(|c| c.dates().first().copied());
     Ok(Table { rows: rows.iter().map(|b| b.pattern.clone()).collect(), date })
 }
 

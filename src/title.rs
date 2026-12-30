@@ -24,23 +24,38 @@ impl Corner {
         }
     }
 
-    pub fn date(&self) -> Option<Date> {
-        self.dates().next()
+    pub fn dates(&self) -> Vec<Date> {
+        let mut found = Vec::new();
+        self.scan((0, self.w), (0, self.lum.len() / self.w.max(1)), &mut found);
+        found
     }
 
-    fn dates(&self) -> impl Iterator<Item = Date> + '_ {
-        let rows = self.lum.chunks_exact(self.w.max(1));
-        runs(rows.map(|r| r.iter().any(|&l| l < 255 - INK))).into_iter().filter_map(|(a, b)| self.line(a, b))
+    fn scan(&self, xs: Span, ys: Span, found: &mut Vec<Date>) {
+        let dark = |x: usize, y: usize| self.lum[y * self.w + x] < 255 - INK;
+        for (y0, y1) in runs(ys, |y| (xs.0..xs.1).any(|x| dark(x, y))) {
+            let mut blocks: Vec<Span> = Vec::new();
+            for (x0, x1) in runs(xs, |x| (y0..y1).any(|y| dark(x, y))) {
+                match blocks.last_mut() {
+                    Some(b) if x0 - b.1 <= y1 - y0 => b.1 = x1,
+                    _ => blocks.push((x0, x1)),
+                }
+            }
+            match blocks[..] {
+                [block] if (y0, y1) == ys => found.extend(self.line(block, ys)),
+                _ => blocks.iter().for_each(|&b| self.scan(b, (y0, y1), found)),
+            }
+        }
     }
 
-    fn line(&self, y0: usize, y1: usize) -> Option<Date> {
+    fn line(&self, xs: Span, (y0, y1): Span) -> Option<Date> {
         let h = y1 - y0;
         if h < 10 {
             return None;
         }
-        let dark = *self.lum[y0 * self.w..y1 * self.w].iter().min()? as u32;
-        let ink = |x: usize, y: usize| ((255 - self.lum[y * self.w + x] as u32) * 255 / (255 - dark).max(1)) as u8;
-        let glyphs: Vec<Glyph> = runs((0..self.w).map(|x| (y0..y1).any(|y| ink(x, y) > INK)))
+        let lum = |x: usize, y: usize| self.lum[y * self.w + x] as u32;
+        let dark = (y0..y1).flat_map(|y| (xs.0..xs.1).map(move |x| lum(x, y))).min()?;
+        let ink = |x: usize, y: usize| ((255 - lum(x, y)) * 255 / (255 - dark).max(1)) as u8;
+        let glyphs: Vec<Glyph> = runs(xs, |x| (y0..y1).any(|y| ink(x, y) > INK))
             .into_iter()
             .map(|(x0, x1)| {
                 let solid = |y: &usize| (x0..x1).any(|x| ink(x, *y) > INK);
@@ -59,6 +74,8 @@ impl Corner {
         glyphs.windows(10).find_map(date_of)
     }
 }
+
+type Span = (usize, usize);
 
 #[derive(Clone, Copy)]
 enum Glyph {
@@ -80,11 +97,11 @@ fn date_of(g: &[Glyph]) -> Option<Date> {
     Date::parse(&iso).filter(|d| d.iso() == iso && Date::from_days(d.days()) == *d)
 }
 
-fn runs(flags: impl Iterator<Item = bool>) -> Vec<(usize, usize)> {
+fn runs((from, to): Span, on: impl Fn(usize) -> bool) -> Vec<Span> {
     let mut out = Vec::new();
     let mut start = None;
-    for (i, on) in flags.chain([false]).enumerate() {
-        match (on, start) {
+    for i in from..=to {
+        match (i < to && on(i), start) {
             (true, None) => start = Some(i),
             (false, Some(s)) => {
                 out.push((s, i));
@@ -96,7 +113,7 @@ fn runs(flags: impl Iterator<Item = bool>) -> Vec<(usize, usize)> {
     out
 }
 
-fn shrink(ink: impl Fn(usize, usize) -> u8, (x0, x1): (usize, usize), (y0, y1): (usize, usize)) -> [f32; TW * TH] {
+fn shrink(ink: impl Fn(usize, usize) -> u8, (x0, x1): Span, (y0, y1): Span) -> [f32; TW * TH] {
     let edge = |a: usize, b: usize, i: usize, n: usize| a as f32 + (b - a) as f32 * i as f32 / n as f32;
     let mut out = [0.0; TW * TH];
     for (k, o) in out.iter_mut().enumerate() {
@@ -289,7 +306,30 @@ mod tests {
         })
         .unwrap();
         let want: Vec<&str> = include_str!("../tests/fixtures/title-dates.txt").lines().collect();
-        assert_eq!(c.dates().map(|d| d.iso()).collect::<Vec<_>>(), want);
+        assert_eq!(c.dates().iter().map(|d| d.iso()).collect::<Vec<_>>(), want);
+    }
+
+    #[test]
+    fn reads_titles_next_to_a_growing_table() {
+        let titles = [
+            (&include_bytes!("../tests/fixtures/gpv-2026-12-14.png")[..], "2026-12-14"),
+            (include_bytes!("../tests/fixtures/gpv-2026-12-15.png"), "2026-12-15"),
+            (include_bytes!("../tests/fixtures/gpv-2026-12-17.png"), "2026-12-17"),
+            (include_bytes!("../tests/fixtures/gpv-2026-12-30.png"), "2026-12-30"),
+        ];
+        for (png, day) in titles {
+            for share in [2, 1] {
+                let mut c = Corner { w: 0, max_h: 0, lum: Vec::new() };
+                crate::grid::decode_rows(png, |_, rgb| {
+                    c.w = rgb.len() / 3 / share;
+                    c.max_h = rgb.len() / 3 / 5;
+                    c.push(rgb);
+                })
+                .unwrap();
+                eprintln!("{day} 1/{share}: {:?}", c.dates().iter().map(|d| d.iso()).collect::<Vec<_>>());
+                assert_eq!(c.dates()[0].iso(), day);
+            }
+        }
     }
 
     #[test]
