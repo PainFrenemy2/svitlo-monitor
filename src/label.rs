@@ -26,7 +26,8 @@ use crate::app::{App, WM_LABEL_CLOCK, WM_LABEL_LAYOUT, try_app};
 use crate::config::LabelOn;
 use crate::fmt;
 use crate::gfx::{Align, Canvas, Font, Gfx, Rect};
-use crate::kyiv::{Date, Now};
+use crate::kyiv::Now;
+use crate::outage::Outage;
 use crate::schedule::{Plan, Power, QUEUES, status};
 use crate::sys;
 use crate::theme::Color;
@@ -66,20 +67,6 @@ impl Content {
     }
 }
 
-fn at(min: i64, today: Date) -> String {
-    let day = min.div_euclid(1440);
-    let m = min.rem_euclid(1440) as u32;
-    let base = today.days();
-    if day == base + 1 && m == 0 {
-        return "24:00".into();
-    }
-    match day - base {
-        0 => fmt::hm(m),
-        1 => format!("завтра {}", fmt::hm(m)),
-        _ => format!("{} {}", fmt::day_month(Date::from_days(day)), fmt::hm(m)),
-    }
-}
-
 pub fn describe(plan: &Plan, q: usize, now: &Now, warn_min: u32) -> Line {
     let st = status(plan, q, now);
     let now_s = now.abs_sec();
@@ -89,7 +76,7 @@ pub fn describe(plan: &Plan, q: usize, now: &Now, warn_min: u32) -> Line {
         Power::On => match st.next_off {
             Some((start, _)) => {
                 let secs = start * 60 - now_s;
-                let until = at(start, today);
+                let until = fmt::until(start, today);
                 if secs <= warn_min as i64 * 60 {
                     let tone = if secs <= ALERT_SECS { Tone::Alert } else { Tone::Soon };
                     let left = left(start);
@@ -103,11 +90,19 @@ pub fn describe(plan: &Plan, q: usize, now: &Now, warn_min: u32) -> Line {
                     )
                 }
             }
-            None => (Tone::Calm, "Світло є".into(), "вимкнень у графіку немає".into(), "світло є".into()),
+            None => {
+                let spared = plan.exempt(today, q);
+                let detail = if spared {
+                    "графік не для вашої адреси"
+                } else {
+                    "вимкнень у графіку немає"
+                };
+                (Tone::Calm, "Світло є".into(), detail.into(), "світло є".into())
+            }
         },
         Power::Off => match (st.until, st.until_known) {
             (Some(u), true) => {
-                let until = at(u, today);
+                let until = fmt::until(u, today);
                 (
                     Tone::Off,
                     format!("Без світла до {until}"),
@@ -117,7 +112,12 @@ pub fn describe(plan: &Plan, q: usize, now: &Now, warn_min: u32) -> Line {
             }
             (u, _) => {
                 let end = u.unwrap_or((today.days() + 1) * 1440);
-                (Tone::Off, "Без світла".into(), format!("щонайменше до {}", at(end, today)), "без світла".into())
+                (
+                    Tone::Off,
+                    "Без світла".into(),
+                    format!("щонайменше до {}", fmt::until(end, today)),
+                    "без світла".into(),
+                )
             }
         },
         Power::Unknown => (Tone::Muted, "Світло".into(), "графік ще не вийшов".into(), "графіка ще немає".into()),
@@ -125,25 +125,46 @@ pub fn describe(plan: &Plan, q: usize, now: &Now, warn_min: u32) -> Line {
     Line { queue: Some(q), tone, title, detail, short }
 }
 
-fn muted(detail: &str) -> Line {
-    Line { queue: None, tone: Tone::Muted, title: "Світло".into(), detail: detail.into(), short: detail.into() }
+fn outage_line(o: &Outage, now: &Now) -> Line {
+    let detail = match (o.affected(3), o.promised(now)) {
+        (Some(places), Some(u)) => format!("до {} · {places}", fmt::until(u, now.date)),
+        (Some(places), None) => places,
+        (None, _) => o.returns(now),
+    };
+    Line {
+        queue: o.queue.filter(|_| o.sure()),
+        tone: if o.sure() { Tone::Off } else { Tone::Soon },
+        title: o.title(),
+        detail,
+        short: o.short(now),
+    }
 }
 
-pub fn content(plan: &Plan, queues: &[usize], now: &Now, warn_min: u32, loading: bool) -> Content {
-    let lines = if queues.is_empty() {
-        vec![muted("оберіть свою чергу")]
-    } else if plan.days.is_empty() {
-        vec![muted(if loading { "завантаження графіка…" } else { "немає даних" })]
-    } else {
-        queues
-            .iter()
-            .filter(|&&q| {
-                let st = status(plan, q, now);
-                !(st.power == Power::On && st.next_off.is_none())
-            })
-            .map(|&q| describe(plan, q, now, warn_min))
-            .collect()
-    };
+pub fn queue_line(plan: &Plan, q: usize, queues: &[usize], now: &Now, warn_min: u32) -> Line {
+    match plan.outage.as_ref().filter(|o| o.covers(q, queues)) {
+        Some(o) => Line { queue: Some(q), ..outage_line(o, now) },
+        None => describe(plan, q, now, warn_min),
+    }
+}
+
+pub fn content(plan: &Plan, queues: &[usize], now: &Now, warn_min: u32) -> Content {
+    let mut lines: Vec<Line> = Vec::new();
+    if let Some(o) = plan.outage.as_ref().filter(|o| !queues.iter().any(|&q| o.covers(q, queues))) {
+        lines.push(outage_line(o, now));
+    }
+    for &q in queues {
+        let st = status(plan, q, now);
+        let covered = plan.outage.as_ref().is_some_and(|o| o.covers(q, queues));
+        if covered || st.power == Power::Off || st.next_off.is_some() {
+            lines.push(queue_line(plan, q, queues, now, warn_min));
+        }
+    }
+    if lines.is_empty() && queues.is_empty() {
+        let hint = "оберіть свою чергу".to_string();
+        lines.push(Line {
+            queue: None, tone: Tone::Muted, title: "Світло".into(), short: hint.clone(), detail: hint
+        });
+    }
     let mut c = Content { lines, more: 0 };
     if c.lines.len() > MAX_LINES {
         c.more = c.lines.len() - (MAX_LINES - 1);
@@ -319,10 +340,9 @@ pub fn draw(
     let item_w = |it: &Item| -> (f32, f32) {
         match it {
             Item::Queue(l) => {
-                let name = l.queue.map_or("", |q| QUEUES[q]);
-                let (wq, _) = g.measure(name, T1);
+                let wq = l.queue.map_or(0.0, |q| g.measure(QUEUES[q], T1).0 + 5.0);
                 let (ws, _) = g.measure(&l.short, T2);
-                (wq, 5.0 + SMALL_HOUSE + 5.0 + wq + 5.0 + ws + 7.0)
+                (wq, 5.0 + SMALL_HOUSE + 5.0 + wq + ws + 7.0)
             }
             Item::More(s) => (0.0, 7.0 + g.measure(s, T2).0 + 7.0),
         }
@@ -352,9 +372,10 @@ pub fn draw(
                     }
                     let (wq, _) = item_w(it);
                     let qx = cx + 5.0 + SMALL_HOUSE + 5.0;
-                    let name = l.queue.map_or("", |q| QUEUES[q]);
-                    text(name, Rect::new(qx, top, wq + 2.0, ROW), T1, i.text);
-                    let sx = qx + wq + 5.0;
+                    if let Some(q) = l.queue {
+                        text(QUEUES[q], Rect::new(qx, top, wq, ROW), T1, i.text);
+                    }
+                    let sx = qx + wq;
                     let sc = match l.tone {
                         Tone::Calm | Tone::Off => i.text,
                         t => detail_color(t, &i, blink),
@@ -827,6 +848,10 @@ unsafe fn find_clock(uia: &IUIAutomation, bar: HWND) -> Option<(IUIAutomationEle
 
 impl App {
     pub fn update_label(&mut self, now: &Now) {
+        let content = content(&self.plan, &self.cfg.queues, now, self.cfg.warn_min);
+        if content.lines.is_empty() {
+            return self.drop_labels();
+        }
         let bars = taskbars();
         let want = targets(&self.cfg.taskbar_label, &bars);
         let (keep, gone): (Vec<Label>, Vec<Label>) = std::mem::take(&mut self.labels)
@@ -846,7 +871,6 @@ impl App {
         } else if self.clock.is_none() {
             self.clock = ClockFinder::start(self.host);
         }
-        let content = content(&self.plan, &self.cfg.queues, now, self.cfg.warn_min, self.sync.busy);
         let blink = now.unix % 2 == 1;
         for l in &mut self.labels {
             l.set(&self.gfx, content.clone(), blink);
@@ -955,7 +979,9 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schedule::DayPlan;
+    use crate::kyiv::Date;
+    use crate::outage::{Cause, Scope, minute};
+    use crate::schedule::{DayPlan, Exempt};
 
     fn plan(d: Date) -> Plan {
         let mut today = vec![0u64; 12];
@@ -1001,11 +1027,62 @@ mod tests {
         let p = plan(d);
         let now = Now::at(d, 16, 48);
         let queues = |c: &Content| c.lines.iter().map(|l| l.queue).collect::<Vec<_>>();
-        assert_eq!(queues(&content(&p, &[0, 4], &now, 30, false)), [Some(4)]);
-        assert!(content(&p, &[0], &now, 30, false).lines.is_empty());
-        assert!(content(&p, &[4], &Now::at(d.add_days(1), 12, 30), 30, false).lines.is_empty());
-        assert_eq!(content(&p, &[], &now, 30, false).lines[0].detail, "оберіть свою чергу");
-        assert_eq!(content(&Plan::default(), &[4], &now, 30, false).lines[0].detail, "немає даних");
+        assert_eq!(queues(&content(&p, &[0, 4], &now, 30)), [Some(4)]);
+        assert!(content(&p, &[0], &now, 30).lines.is_empty());
+        assert!(content(&p, &[4], &Now::at(d.add_days(1), 12, 30), 30).lines.is_empty());
+        assert!(content(&Plan::default(), &[4], &now, 30).lines.is_empty());
+        assert!(content(&p, &[4], &Now::at(d.add_days(3), 12, 0), 30).lines.is_empty());
+        assert_eq!(content(&p, &[], &now, 30).lines[0].detail, "оберіть свою чергу");
+    }
+
+    #[test]
+    fn says_nothing_when_the_schedule_is_not_for_this_address() {
+        let d = Date::new(2026, 12, 14);
+        let mut p = plan(d);
+        let now = Now::at(d, 16, 48);
+        for date in [d, d.add_days(1)] {
+            p.judge(Exempt { date, queue: 4, mask: p.table(date, 4).unwrap() }, false);
+        }
+        assert!(content(&p, &[4], &now, 30).lines.is_empty());
+        p.days[0].off[4] |= 1 << 36;
+        assert_eq!(content(&p, &[4], &now, 30).lines[0].title, "Світло до 18:00");
+    }
+
+    #[test]
+    fn an_outage_at_the_address_comes_first() {
+        let d = Date::new(2026, 12, 14);
+        let mut p = plan(d);
+        let now = Now::at(d, 16, 48);
+        let outage = Outage {
+            cause: Cause::Emergency,
+            scope: Scope::House,
+            since: Some(minute(d, 15, 10)),
+            until: Some(minute(d, 20, 0)),
+            city: "Луцьк".into(),
+            places: Vec::new(),
+            queue: Some(4),
+            checked: now.unix,
+        };
+        p.outage = Some(outage.clone());
+        let c = content(&p, &[4], &now, 30);
+        assert_eq!((c.lines.len(), c.lines[0].queue, c.lines[0].tone), (1, Some(4), Tone::Off));
+        assert_eq!(
+            (c.lines[0].title.as_str(), c.lines[0].detail.as_str()),
+            ("Аварійне відключення", "світло обіцяють о 20:00")
+        );
+
+        p.outage = Some(Outage { scope: Scope::Street, places: vec!["1".into(), "3".into()], ..outage.clone() });
+        let c = content(&p, &[4], &now, 30);
+        assert_eq!(
+            c.lines.iter().map(|l| (l.queue, l.tone)).collect::<Vec<_>>(),
+            [(None, Tone::Soon), (Some(4), Tone::Calm)]
+        );
+        assert_eq!(c.lines[0].detail, "до 20:00 · буд. 1, 3");
+        assert_eq!(content(&p, &[0], &now, 30).lines.len(), 1);
+
+        p.outage = Some(Outage { queue: None, ..outage });
+        assert_eq!(content(&p, &[0], &now, 30).lines[0].tone, Tone::Off);
+        assert_eq!(content(&p, &[0, 4], &now, 30).lines.len(), 2);
     }
 
     #[test]
@@ -1013,11 +1090,11 @@ mod tests {
         let d = Date::new(2026, 12, 14);
         let evening = (37..=43).fold(0u64, |m, s| m | 1 << s);
         let all = Plan { days: vec![DayPlan { date: d, off: vec![evening; 12] }], ..Default::default() };
-        let c = content(&all, &[4, 0, 1, 2, 3, 5], &Now::at(d, 12, 0), 30, false);
+        let c = content(&all, &[4, 0, 1, 2, 3, 5], &Now::at(d, 12, 0), 30);
         assert_eq!((c.lines.len(), c.more), (3, 3));
         assert_eq!(more_text(3), "ще 3 черги");
         assert_eq!(more_text(5), "ще 5 черг");
-        assert_eq!(content(&Plan::default(), &[], &Now::at(d, 12, 0), 30, true).lines[0].detail, "оберіть свою чергу");
+        assert_eq!(content(&Plan::default(), &[], &Now::at(d, 12, 0), 30).lines[0].detail, "оберіть свою чергу");
     }
 
     #[test]

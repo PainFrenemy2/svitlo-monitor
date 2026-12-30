@@ -38,6 +38,15 @@ pub fn when(abs_min: i64, today: Date) -> String {
     }
 }
 
+pub fn at(abs_min: i64, today: Date) -> String {
+    let text = when(abs_min, today);
+    if text.starts_with(|c: char| c.is_ascii_digit()) && text.len() == 5 { format!("о {text}") } else { text }
+}
+
+pub fn until(abs_min: i64, today: Date) -> String {
+    when(abs_min, today).replace(" о ", " ")
+}
+
 pub fn day_long(d: Date) -> String {
     format!("{}, {} {}", WEEKDAYS[d.weekday()], d.d, MONTHS_GEN[(d.m - 1) as usize])
 }
@@ -129,6 +138,10 @@ mod tests {
         assert_eq!(when(today.days() * 1440 + 1110, today), "18:30");
         assert_eq!(when(today.add_days(1).days() * 1440, today), "24:00");
         assert_eq!(when(today.add_days(1).days() * 1440 + 90, today), "завтра о 01:30");
+        assert_eq!(at(today.days() * 1440 + 960, today), "о 16:00");
+        assert_eq!(at(today.add_days(1).days() * 1440 + 90, today), "завтра о 01:30");
+        assert_eq!(until(today.add_days(1).days() * 1440 + 90, today), "завтра 01:30");
+        assert_eq!(until(today.add_days(2).days() * 1440 + 90, today), "16 грудня 01:30");
         let matches = |n| count(n, "збіг", "збіги", "збігів");
         assert_eq!(
             [matches(1), matches(3), matches(5), matches(11), matches(21), matches(112)],

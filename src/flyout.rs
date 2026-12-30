@@ -11,7 +11,8 @@ use crate::app::{App, SyncState, WM_REAP, try_app};
 use crate::fmt;
 use crate::gfx::{Align, Font, Rect, glyph};
 use crate::kyiv::Now;
-use crate::label::{Tone, describe};
+use crate::label::{Tone, queue_line};
+use crate::outage::{Outage, Scope};
 use crate::providers::Region;
 use crate::schedule::{Plan, Power, QUEUES, intervals, off_minutes, status};
 use crate::sys;
@@ -31,6 +32,7 @@ const TIMER_PREVIEW: usize = 3;
 pub enum Hit {
     Refresh,
     Settings,
+    Address,
     ToggleView,
     Day(usize),
     Retry,
@@ -57,15 +59,43 @@ pub struct Model<'a> {
     pub compact: bool,
 }
 
+impl Model<'_> {
+    fn outage_at(&self, q: usize) -> Option<&Outage> {
+        self.plan.outage.as_ref().filter(|o| o.covers(q, self.queues))
+    }
+
+    fn spared(&self) -> bool {
+        let days = [self.now.date, self.now.date.add_days(1)];
+        self.queues.iter().any(|&q| days.iter().any(|&d| self.plan.exempt(d, q)))
+            && self.queues.iter().all(|&q| days.iter().all(|&d| self.plan.mask(d, q).unwrap_or(0) == 0))
+    }
+}
+
 pub fn paint(ui: &mut Ui<Hit>, m: &Model) -> f32 {
     ui.fill(Rect::new(0.0, 0.0, W, 4000.0), ui.p.bg);
     let mut y = header(ui, m);
     if let Some(n) = &m.plan.notice {
-        y = notice(ui, n, y);
+        y = notice(ui, n, false, y);
     }
-    let empty = m.plan.days.is_empty();
+    if let Some(n) = m.plan.site_notice.as_ref().filter(|n| m.plan.notice.as_ref() != Some(*n)) {
+        y = notice(ui, n, m.spared(), y);
+    }
+    let known = m.plan.known_from(m.now.date);
+    let at_my_queue = m.view == View::Mine && m.queues.iter().any(|&q| m.outage_at(q).is_some());
+    let in_hero = at_my_queue && m.queues.len() == 1;
+    if let Some(o) = m.plan.outage.as_ref().filter(|_| !in_hero && !(at_my_queue && known)) {
+        y = outage_card(ui, m, o, y);
+    }
     match (m.view, m.queues) {
-        _ if empty => y = no_data(ui, m, y),
+        (View::Mine, []) if !known => {
+            y = pick_queue(ui, y);
+            y = no_data(ui, m, y + 10.0);
+        }
+        (View::Mine, [q]) if !known && in_hero => {
+            y = hero(ui, m, *q, y);
+            y = no_data(ui, m, y + 10.0);
+        }
+        _ if !known => y = no_data(ui, m, y),
         (View::Mine, [q]) => {
             y = hero(ui, m, *q, y);
             y = day_section(ui, m, *q, 0, y);
@@ -105,21 +135,49 @@ fn header(ui: &mut Ui<Hit>, m: &Model) -> f32 {
     62.0
 }
 
-fn notice(ui: &mut Ui<Hit>, text: &str, y: f32) -> f32 {
+fn outage_card(ui: &mut Ui<Hit>, m: &Model, o: &Outage, y: f32) -> f32 {
     let p = ui.p;
+    let color = if o.sure() { p.red } else { p.orange };
+    let (x, w) = (PAD + 34.0, W - 2.0 * PAD - 46.0);
+    let places = o.affected(24);
+    let hint = match o.scope {
+        Scope::House => None,
+        Scope::Street => Some("Вказати номер будинку"),
+        Scope::Place => Some("Вказати вулицю"),
+    };
+    let list = places.as_ref().map_or(0.0, |t| ui.g.measure_wrapped(t, SMALL, w) + 4.0);
+    let h = 52.0 + list + if hint.is_some() { 26.0 } else { 0.0 };
+    let r = Rect::new(PAD, y, W - 2.0 * PAD, h);
+    ui.round(r, 8.0, color.alpha(0.13));
+    ui.stroke(r, 8.0, color.alpha(0.35), 1.0);
+    ui.icon(glyph::WARNING, Rect::new(PAD + 10.0, y + 10.0, 18.0, 18.0), 14.0, color);
+    ui.text(&o.title(), Rect::new(x, y + 9.0, w, 18.0), BODY.semibold(), p.text, Align::Start);
+    ui.text(&o.returns(&m.now), Rect::new(x, y + 27.0, w, 17.0), SMALL, p.text2, Align::Start);
+    if let Some(t) = &places {
+        ui.para(t, x, y + 46.0, w, SMALL, p.text2);
+    }
+    if let Some(label) = hint {
+        ui.link(x, r.b() - 31.0, 24.0, label, Some(glyph::CHEVRON_RIGHT), Hit::Address, false);
+    }
+    y + h + 10.0
+}
+
+fn notice(ui: &mut Ui<Hit>, text: &str, calm: bool, y: f32) -> f32 {
+    let p = ui.p;
+    let (color, icon) = if calm { (p.green, glyph::INFO) } else { (p.orange, glyph::WARNING) };
     let w = W - 2.0 * PAD;
     let h = ui.g.measure_wrapped(text, SMALL, w - 44.0).min(96.0) + 20.0;
     let r = Rect::new(PAD, y, w, h);
-    ui.round(r, 8.0, p.orange.alpha(0.13));
-    ui.stroke(r, 8.0, p.orange.alpha(0.35), 1.0);
-    ui.icon(glyph::WARNING, Rect::new(PAD + 10.0, y + 10.0, 18.0, 18.0), 14.0, p.orange);
+    ui.round(r, 8.0, color.alpha(0.13));
+    ui.stroke(r, 8.0, color.alpha(0.35), 1.0);
+    ui.icon(icon, Rect::new(PAD + 10.0, y + 10.0, 18.0, 18.0), 14.0, color);
     ui.para(text, PAD + 34.0, y + 10.0, w - 44.0, SMALL, p.text);
     y + h + 10.0
 }
 
 struct HeroText {
     color: Color,
-    title: &'static str,
+    title: String,
     caption: &'static str,
     big: String,
     big_color: Color,
@@ -151,6 +209,25 @@ fn hero_text(m: &Model, q: usize, p: &Palette) -> HeroText {
             (f, format!("з {}", clock(from)), if to.rem_euclid(1440) == 0 { "24:00".into() } else { clock(to) })
         })
     };
+    if let Some(o) = m.outage_at(q) {
+        let since = o.since.map(|s| format!(" · з {}", fmt::when(s, today))).unwrap_or_default();
+        let (caption, big, sub) = match o.promised(&m.now) {
+            Some(u) => {
+                let left = fmt::countdown(u * 60 - now_s);
+                ("Світло обіцяють через", left, format!("{} · за даними обленерго", at(u)))
+            }
+            None => ("За даними обленерго", "Без світла".into(), format!("{}{since}", o.returns(&m.now))),
+        };
+        return HeroText {
+            color: p.red,
+            title: o.title(),
+            caption,
+            big,
+            big_color: p.text,
+            sub,
+            bar: o.promised(&m.now).and_then(|u| progress(o.since, u)),
+        };
+    }
     match st.power {
         Power::On => match st.next_off {
             Some((start, end)) => {
@@ -162,7 +239,7 @@ fn hero_text(m: &Model, q: usize, p: &Palette) -> HeroText {
                 };
                 HeroText {
                     color: if soon { p.orange } else { p.green },
-                    title: if soon { "Світло є · скоро вимкнення" } else { "Світло є" },
+                    title: if soon { "Світло є · скоро вимкнення" } else { "Світло є" }.into(),
                     caption: "Вимкнення через",
                     big: fmt::countdown(secs),
                     big_color: if soon { p.orange } else { p.text },
@@ -172,8 +249,12 @@ fn hero_text(m: &Model, q: usize, p: &Palette) -> HeroText {
             }
             None => HeroText {
                 color: p.green,
-                title: "Світло є",
-                caption: "За графіком",
+                title: "Світло є".into(),
+                caption: if m.plan.exempt(today, q) {
+                    "За вашою адресою"
+                } else {
+                    "За графіком"
+                },
                 big: "Без вимкнень".into(),
                 big_color: p.text,
                 sub: if m.plan.mask(today.add_days(1), q).is_some() {
@@ -194,7 +275,7 @@ fn hero_text(m: &Model, q: usize, p: &Palette) -> HeroText {
             };
             HeroText {
                 color: p.red,
-                title: "Світла немає",
+                title: "Світла немає".into(),
                 caption,
                 big: fmt::countdown(until * 60 - now_s),
                 big_color: p.text,
@@ -204,7 +285,7 @@ fn hero_text(m: &Model, q: usize, p: &Palette) -> HeroText {
         }
         Power::Unknown => HeroText {
             color: p.text3,
-            title: "Графік невідомий",
+            title: "Графік невідомий".into(),
             caption: "На сьогодні",
             big: "Немає даних".into(),
             big_color: p.text2,
@@ -222,11 +303,11 @@ fn hero(ui: &mut Ui<Hit>, m: &Model, q: usize, y0: f32) -> f32 {
     ui.card(Rect::new(x, y0, w, h));
 
     let cx = x + 16.0;
-    let (tw, _) = ui.measure(ht.title, SMALL.semibold());
+    let (tw, _) = ui.measure(&ht.title, SMALL.semibold());
     let pill = Rect::new(cx, y0 + 16.0, tw + 32.0, 26.0);
     ui.round(pill, 13.0, ht.color.alpha(if p.dark { 0.16 } else { 0.12 }));
     ui.circle(pill.x + 13.0, pill.cy(), 4.0, ht.color);
-    ui.text(ht.title, Rect::new(pill.x + 23.0, pill.y, tw + 4.0, pill.h), SMALL.semibold(), ht.color, Align::Start);
+    ui.text(&ht.title, Rect::new(pill.x + 23.0, pill.y, tw + 4.0, pill.h), SMALL.semibold(), ht.color, Align::Start);
 
     ui.text(ht.caption, Rect::new(cx, y0 + 52.0, w - 32.0, 16.0), SMALL, p.text2, Align::Start);
     ui.text(
@@ -249,7 +330,11 @@ fn hero(ui: &mut Ui<Hit>, m: &Model, q: usize, y0: f32) -> f32 {
     y0 + h
 }
 
-fn timeline(ui: &mut Ui<Hit>, r: Rect, mask: u64, now_min: Option<u32>, hit: Hit) -> Option<(f32, u32)> {
+fn off_color(p: &Palette, spared: bool) -> Color {
+    if spared { p.text3.alpha(0.35) } else { p.off }
+}
+
+fn timeline(ui: &mut Ui<Hit>, r: Rect, mask: u64, spared: bool, now_min: Option<u32>, hit: Hit) -> Option<(f32, u32)> {
     let p = ui.p;
     ui.zone(r.inset(0.0, -6.0), hit);
     ui.round(r, 6.0, p.track);
@@ -260,7 +345,7 @@ fn timeline(ui: &mut Ui<Hit>, r: Rect, mask: u64, now_min: Option<u32>, hit: Hit
     }
     for (a, b) in intervals(mask) {
         let seg = Rect::new(x_of(a), r.y, x_of(b) - x_of(a), r.h).inset(1.5, 3.0);
-        ui.round(seg, 4.0, p.off);
+        ui.round(seg, 4.0, off_color(p, spared));
     }
     if let Some(nm) = now_min {
         let x = x_of(nm);
@@ -321,30 +406,13 @@ fn day_section(ui: &mut Ui<Hit>, m: &Model, q: usize, di: usize, y0: f32) -> f32
     ui.text(title, Rect::new(PAD, y, tw + 2.0, 20.0), BODY.semibold(), p.text, Align::Start);
     ui.text(&fmt::day_long(date), Rect::new(PAD + tw + 8.0, y, 180.0, 20.0), SMALL, p.text3, Align::Start);
 
-    let Some(mask) = m.plan.mask(date, q) else {
-        let r = Rect::new(PAD, y + 28.0, W - 2.0 * PAD, 52.0);
-        ui.round(r, 8.0, p.card);
-        ui.stroke(r, 8.0, p.stroke.alpha(0.6), 1.0);
-        ui.icon(glyph::CALENDAR, Rect::new(r.x + 12.0, r.y, 24.0, r.h), 16.0, p.text3);
-        ui.text(
-            "Графік ще не опубліковано",
-            Rect::new(r.x + 44.0, r.y + 8.0, r.w - 56.0, 18.0),
-            BODY,
-            p.text2,
-            Align::Start,
-        );
-        ui.text(
-            "Зазвичай з’являється напередодні ввечері",
-            Rect::new(r.x + 44.0, r.y + 27.0, r.w - 56.0, 16.0),
-            CAPTION,
-            p.text3,
-            Align::Start,
-        );
-        return r.b();
-    };
+    let Some(mask) = m.plan.mask(date, q) else { return not_published(ui, di, y + 28.0) };
 
+    let spared = m.plan.exempt(date, q);
     let total = off_minutes(mask);
-    let summary = if total == 0 {
+    let summary = if spared {
+        "не для вашої адреси".to_string()
+    } else if total == 0 {
         "без вимкнень".to_string()
     } else {
         format!("без світла {}", fmt::span(total))
@@ -353,14 +421,20 @@ fn day_section(ui: &mut Ui<Hit>, m: &Model, q: usize, di: usize, y0: f32) -> f32
 
     let r = Rect::new(PAD, y + 30.0, W - 2.0 * PAD, 26.0);
     let now_min = (di == 0).then_some(m.now.minute());
-    let hover = timeline(ui, r, mask, now_min, Hit::Timeline(di));
+    let drawn = m.plan.table(date, q).unwrap_or(mask);
+    let hover = timeline(ui, r, drawn, spared, now_min, Hit::Timeline(di));
     axis(ui, r, r.b() + 4.0);
 
     let iv = intervals(mask);
     let mut y = r.b() + 24.0;
     if iv.is_empty() {
         ui.icon(glyph::CHECK, Rect::new(PAD, y, 16.0, 24.0), 12.0, p.green);
-        ui.text("Відключень не заплановано", Rect::new(PAD + 22.0, y, 260.0, 24.0), SMALL, p.text2, Align::Start);
+        let text = if spared {
+            "Вашої адреси цей графік не стосується"
+        } else {
+            "Відключень не заплановано"
+        };
+        ui.text(text, Rect::new(PAD + 22.0, y, W - 2.0 * PAD - 22.0, 24.0), SMALL, p.text2, Align::Start);
         y += 24.0;
     } else {
         let cw = (W - 2.0 * PAD - 8.0) / 2.0;
@@ -392,6 +466,22 @@ fn day_section(ui: &mut Ui<Hit>, m: &Model, q: usize, di: usize, y0: f32) -> f32
     y
 }
 
+fn not_published(ui: &mut Ui<Hit>, di: usize, y: f32) -> f32 {
+    let p = ui.p;
+    let r = Rect::new(PAD, y, W - 2.0 * PAD, 52.0);
+    ui.round(r, 8.0, p.card);
+    ui.stroke(r, 8.0, p.stroke.alpha(0.6), 1.0);
+    ui.icon(glyph::CALENDAR, Rect::new(r.x + 12.0, r.y, 24.0, r.h), 16.0, p.text3);
+    let (title, detail) = if di == 0 {
+        ("Графіка на сьогодні немає", "Щойно з’явиться, покажемо його тут")
+    } else {
+        ("Графік ще не опубліковано", "Зазвичай з’являється напередодні ввечері")
+    };
+    ui.text(title, Rect::new(r.x + 44.0, r.y + 8.0, r.w - 56.0, 18.0), BODY, p.text2, Align::Start);
+    ui.text(detail, Rect::new(r.x + 44.0, r.y + 27.0, r.w - 56.0, 16.0), CAPTION, p.text3, Align::Start);
+    r.b()
+}
+
 fn tone_color(t: Tone, p: &Palette) -> Color {
     match t {
         Tone::Calm => p.green,
@@ -409,7 +499,7 @@ fn queue_cards(ui: &mut Ui<Hit>, m: &Model, qs: &[usize], y0: f32) -> f32 {
     let r = Rect::new(PAD, y0, W - 2.0 * PAD, row_h * qs.len() as f32);
     ui.card(r);
     for (i, &q) in qs.iter().enumerate() {
-        let line = describe(m.plan, q, &m.now, m.warn_min);
+        let line = queue_line(m.plan, q, m.queues, &m.now, m.warn_min);
         let y = r.y + i as f32 * row_h;
         if i > 0 {
             ui.line(r.x + 66.0, y, r.r() - 14.0, y, p.stroke.alpha(if p.dark { 0.9 } else { 1.0 }), 1.0);
@@ -438,27 +528,9 @@ fn queues_day(ui: &mut Ui<Hit>, m: &Model, qs: &[usize], di: usize, y0: f32) -> 
     let (tw, _) = ui.measure(title, BODY.semibold());
     ui.text(title, Rect::new(PAD, y, tw + 2.0, 20.0), BODY.semibold(), p.text, Align::Start);
     ui.text(&fmt::day_long(date), Rect::new(PAD + tw + 8.0, y, 180.0, 20.0), SMALL, p.text3, Align::Start);
-    let Some(dp) = m.plan.day(date) else {
-        let r = Rect::new(PAD, y + 28.0, W - 2.0 * PAD, 52.0);
-        ui.round(r, 8.0, p.card);
-        ui.stroke(r, 8.0, p.stroke.alpha(0.6), 1.0);
-        ui.icon(glyph::CALENDAR, Rect::new(r.x + 12.0, r.y, 24.0, r.h), 16.0, p.text3);
-        ui.text(
-            "Графік ще не опубліковано",
-            Rect::new(r.x + 44.0, r.y + 8.0, r.w - 56.0, 18.0),
-            BODY,
-            p.text2,
-            Align::Start,
-        );
-        ui.text(
-            "Зазвичай з’являється напередодні ввечері",
-            Rect::new(r.x + 44.0, r.y + 27.0, r.w - 56.0, 16.0),
-            CAPTION,
-            p.text3,
-            Align::Start,
-        );
-        return r.b();
-    };
+    if m.plan.day(date).is_none() {
+        return not_published(ui, di, y + 28.0);
+    }
     let gx = PAD + 34.0;
     let gw = W - PAD - gx;
     let (row_h, pitch) = (18.0, 24.0);
@@ -472,10 +544,11 @@ fn queues_day(ui: &mut Ui<Hit>, m: &Model, qs: &[usize], di: usize, y0: f32) -> 
             let x = gx + gw * (hh * 60) as f32 / 1440.0;
             ui.line(x, ry, x, ry + row_h, p.bg.alpha(0.5), 1.0);
         }
-        for (a, b) in intervals(dp.off.get(q).copied().unwrap_or(0)) {
+        let color = off_color(p, m.plan.exempt(date, q));
+        for (a, b) in intervals(m.plan.table(date, q).unwrap_or(0)) {
             let x0 = gx + gw * a as f32 / 1440.0;
             let x1 = gx + gw * b as f32 / 1440.0;
-            ui.round(Rect::new(x0, ry, x1 - x0, row_h).inset(1.0, 2.0), 3.0, p.off);
+            ui.round(Rect::new(x0, ry, x1 - x0, row_h).inset(1.0, 2.0), 3.0, color);
         }
     }
     let bottom = top + qs.len() as f32 * pitch - (pitch - row_h);
@@ -491,8 +564,14 @@ fn queues_day(ui: &mut Ui<Hit>, m: &Model, qs: &[usize], di: usize, y0: f32) -> 
     }
     let mut yy = bottom + 26.0;
     for &q in qs {
-        let iv = intervals(dp.off.get(q).copied().unwrap_or(0));
-        let hours = if iv.is_empty() { "без вимкнень".to_string() } else { fmt::intervals(&iv) };
+        let iv = intervals(m.plan.mask(date, q).unwrap_or(0));
+        let hours = if m.plan.exempt(date, q) {
+            "вашої адреси не стосується".to_string()
+        } else if iv.is_empty() {
+            "без вимкнень".to_string()
+        } else {
+            fmt::intervals(&iv)
+        };
         ui.text(QUEUES[q], Rect::new(PAD, yy, 32.0, 18.0), SMALL.semibold(), p.text2, Align::Start);
         yy += ui.para(&hours, gx, yy + 1.0, gw, SMALL, p.text2).max(18.0) + 2.0;
     }
@@ -527,9 +606,27 @@ fn pick_queue(ui: &mut Ui<Hit>, y0: f32) -> f32 {
 
 fn no_data(ui: &mut Ui<Hit>, m: &Model, y0: f32) -> f32 {
     let p = ui.p;
-    let r = Rect::new(PAD, y0, W - 2.0 * PAD, 132.0);
+    let calm = m.sync.last_ok.is_some();
+    let r = Rect::new(PAD, y0, W - 2.0 * PAD, if calm { 104.0 } else { 132.0 });
     ui.card(r);
-    if m.sync.error.is_some() && !m.sync.busy {
+    if calm {
+        ui.icon(glyph::CALENDAR, Rect::new(r.x + 16.0, r.y + 14.0, 22.0, 26.0), 18.0, p.text2);
+        ui.text(
+            "Графіка зараз немає",
+            Rect::new(r.x + 48.0, r.y + 14.0, r.w - 64.0, 26.0),
+            Font::display(17.0, 600),
+            p.text,
+            Align::Start,
+        );
+        ui.para(
+            "Обленерго не публікувало відключень ні на сьогодні, ні на завтра. Щойно графік вийде, він буде тут.",
+            r.x + 16.0,
+            r.y + 52.0,
+            r.w - 32.0,
+            SMALL,
+            p.text2,
+        );
+    } else if m.sync.error.is_some() && !m.sync.busy {
         ui.icon(glyph::WARNING, Rect::new(r.x + 16.0, r.y + 16.0, 22.0, 22.0), 16.0, p.orange);
         ui.text(
             "Не вдалося завантажити графік",
@@ -777,7 +874,7 @@ impl App {
                 let _ = SetForegroundWindow(hwnd);
             }
             SetTimer(Some(hwnd), TIMER_TICK, 1000, None);
-            if self.sync.busy || self.plan.days.is_empty() {
+            if self.sync.busy {
                 SetTimer(Some(hwnd), TIMER_ANIM, 33, None);
             }
         }
@@ -808,9 +905,8 @@ impl App {
             return;
         }
         let hwnd = f.s.hwnd;
-        let busy = self.sync.busy || self.plan.days.is_empty();
-        unsafe {
-            if busy {
+        if self.sync.busy {
+            unsafe {
                 SetTimer(Some(hwnd), TIMER_ANIM, 33, None);
             }
         }
@@ -846,6 +942,10 @@ impl App {
             Hit::Settings => {
                 self.hide_flyout();
                 self.open_settings();
+            }
+            Hit::Address => {
+                self.hide_flyout();
+                self.open_address();
             }
             Hit::ToggleView => {
                 if let Some(f) = self.flyout.as_mut() {
@@ -920,9 +1020,8 @@ impl App {
             WM_TIMER => match wp.0 {
                 TIMER_TICK => self.flyout.as_ref()?.s.invalidate(),
                 TIMER_ANIM => {
-                    let busy = self.sync.busy || self.plan.days.is_empty();
                     let f = self.flyout.as_ref()?;
-                    if !busy {
+                    if !self.sync.busy {
                         unsafe {
                             let _ = KillTimer(Some(hwnd), TIMER_ANIM);
                         }

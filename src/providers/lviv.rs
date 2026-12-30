@@ -1,9 +1,12 @@
 use std::time::{Duration, Instant};
 
-use super::{AddrRow, Fetched, LookupError, Provider, VILLAGE_ROWS, merge_rows, place_name, sort_rows};
+use super::{
+    AddrRow, Fetched, Local, LookupError, Provider, VILLAGE_ROWS, html_text, merge_rows, place_name, sort_rows,
+};
 use crate::json::Json;
-use crate::kyiv::{Date, Now};
+use crate::kyiv::{self, Date, Now};
 use crate::net::{Http, form_encode};
+use crate::outage::{Address, Cause, Kind, Row, at_address};
 use crate::schedule::{DayPlan, QUEUES, SLOT_MIN, SLOTS, queue_index};
 
 const API: &str = "https://api.loe.lviv.ua/api";
@@ -13,15 +16,29 @@ pub const SITE: &str = "https://poweron.loe.lviv.ua/";
 const TODAY: u32 = 238;
 const TOMORROW: u32 = 256;
 const REDISCOVER: Duration = Duration::from_secs(6 * 3600);
+const CHECK_SECS: u64 = 300;
+const MAX_PLACES: usize = 4;
 
 pub struct Lviv {
     items: [u32; 2],
     rediscovered: Option<Instant>,
+    watched: Option<(Address, Vec<Place>)>,
+}
+
+struct Place {
+    city: u32,
+    street: Option<u32>,
+    name: (String, String),
+}
+
+struct Record {
+    html: String,
+    notice: String,
 }
 
 impl Default for Lviv {
     fn default() -> Self {
-        Lviv { items: [TODAY, TOMORROW], rediscovered: None }
+        Lviv { items: [TODAY, TOMORROW], rediscovered: None, watched: None }
     }
 }
 
@@ -39,7 +56,7 @@ fn get_json(http: &Http, url: &str) -> Result<Json, LookupError> {
 }
 
 fn members(j: &Json) -> &[Json] {
-    j.get("hydra:member").and_then(Json::as_array).unwrap_or(&[])
+    j.get("hydra:member").unwrap_or(j).as_array().unwrap_or(&[])
 }
 
 fn num(j: &Json, key: &str) -> Option<u32> {
@@ -74,10 +91,12 @@ impl Lviv {
         Ok(())
     }
 
-    fn record(&self, http: &Http, slot: usize) -> Result<Option<String>, String> {
+    fn record(&self, http: &Http, slot: usize) -> Result<Option<Record>, String> {
         let want = ["Today", "Tomorrow"][slot];
         match get_json(http, &format!("{API}/menu_items/{}", self.items[slot])) {
-            Ok(j) if text(&j, "name") == want => Ok(Some(text(&j, "rawHtml"))),
+            Ok(j) if text(&j, "name") == want => {
+                Ok(Some(Record { html: text(&j, "rawHtml"), notice: html_text(&text(&j, "description")) }))
+            }
             Ok(_) | Err(LookupError::Other(_)) => Ok(None),
             Err(e) => Err(err_text(e)),
         }
@@ -93,21 +112,24 @@ fn err_text(e: LookupError) -> String {
 
 impl Provider for Lviv {
     fn poll(&mut self, http: &Http, _force: bool, _now: &Now) -> Result<Fetched, String> {
-        let mut texts = Vec::new();
+        let mut records = Vec::new();
         for slot in 0..2 {
-            let t = match self.record(http, slot)? {
-                Some(t) => t,
+            let r = match self.record(http, slot)? {
+                Some(r) => r,
                 None => {
                     self.rediscover(http)?;
                     self.record(http, slot)?.ok_or("графік на сайті обленерго переміщено")?
                 }
             };
-            texts.push(t);
+            records.push(r);
         }
+        let mut notices: Vec<&str> = records.iter().map(|r| r.notice.as_str()).filter(|n| !n.is_empty()).collect();
+        notices.dedup();
+        let notice = Some(notices.join("\n")).filter(|n| !n.is_empty());
         let mut days: Vec<(DayPlan, (Date, u32))> = Vec::new();
         let mut published = None;
-        for t in &texts {
-            let Some((day, made)) = parse_day(t)? else { continue };
+        for r in &records {
+            let Some((day, made)) = parse_day(&r.html)? else { continue };
             published = published.max(Some(made));
             match days.iter().position(|(d, _)| d.date == day.date) {
                 Some(i) if days[i].1 < made => days[i] = (day, made),
@@ -116,7 +138,7 @@ impl Provider for Lviv {
             }
         }
         days.sort_by_key(|(d, _)| d.date);
-        Ok(Fetched { days: days.into_iter().map(|(d, _)| d).collect(), published, notice: None })
+        Ok(Fetched { days: days.into_iter().map(|(d, _)| d).collect(), published, notice })
     }
 
     fn lookup(&self, http: &Http, city: &str, street: &str) -> Result<Vec<AddrRow>, LookupError> {
@@ -152,6 +174,72 @@ impl Provider for Lviv {
         sort_rows(&mut rows);
         Ok(rows)
     }
+
+    fn check(&mut self, http: &Http, at: Option<&Address>, now: &Now) -> Result<Local, LookupError> {
+        let Some(at) = at else { return Ok(Local { next_secs: 3600, ..Default::default() }) };
+        if self.watched.as_ref().is_none_or(|(a, _)| !a.same_street(at)) {
+            self.watched = Some((at.clone(), places(http, at)?));
+        }
+        let places = self.watched.as_ref().map_or(&[][..], |(_, p)| p);
+        let mut rows = Vec::new();
+        for p in places {
+            let street = p.street.map(|id| format!("&street.id={id}")).unwrap_or_default();
+            let j = get_json(http, &format!("{POWER}/pw_accidents?pagination=false&city.id={}{street}", p.city))?;
+            rows.extend(members(&j).iter().filter_map(accident));
+        }
+        let names: Vec<(String, String)> = places.iter().map(|p| p.name.clone()).collect();
+        let next_secs = if places.is_empty() { 3600 } else { CHECK_SECS };
+        if places.is_empty() {
+            self.watched = None;
+        }
+        Ok(Local { outage: Some(at_address(&rows, at, &names, now)), next_secs, ..Default::default() })
+    }
+}
+
+fn places(http: &Http, at: &Address) -> Result<Vec<Place>, LookupError> {
+    let found = get_json(http, &format!("{POWER}/pw_cities?pagination=false&name={}", form_encode(&at.city)))?;
+    let mut out = Vec::new();
+    for c in pick(members(&found), &at.city, MAX_PLACES) {
+        let Some(city) = num(c, "id") else { continue };
+        if at.whole_place() {
+            out.push(Place { city, street: None, name: (text(c, "name"), String::new()) });
+            continue;
+        }
+        let url = format!("{POWER}/pw_streets?pagination=false&city.id={city}&name={}", form_encode(&at.street));
+        for s in pick(members(&get_json(http, &url)?), &at.street, MAX_PLACES) {
+            out.push(Place { city, street: num(s, "id"), name: (text(c, "name"), text(s, "name")) });
+        }
+    }
+    out.truncate(MAX_PLACES);
+    Ok(out)
+}
+
+fn accident(j: &Json) -> Option<Row> {
+    let kind = match (num(j, "switchSubReason").unwrap_or(0), num(j, "typeOff")?) {
+        (1 | 3, _) => Kind::Outage(Cause::Grid),
+        (2, _) => Kind::Schedule,
+        (_, 0) => Kind::Outage(Cause::Planned),
+        (_, 1) => Kind::Outage(Cause::Emergency),
+        (_, 30) => Kind::Outage(Cause::Likely),
+        _ => return None,
+    };
+    Some(Row {
+        kind,
+        city: text(j.get("city")?, "name"),
+        street: text(j.get("street")?, "name"),
+        houses: text(j, "buildingNames"),
+        since: kyiv_minute(&text(j, "dateEvent")),
+        until: kyiv_minute(&text(j, "datePlanIn")),
+    })
+}
+
+fn kyiv_minute(iso: &str) -> Option<i64> {
+    let date = Date::parse(iso)?;
+    let part = |from: usize| iso.get(from..from + 2)?.parse::<i64>().ok();
+    let (hh, mm) = (part(11)?, part(14)?);
+    let sign = if iso.get(19..20)? == "-" { -1 } else { 1 };
+    let shift = sign * (part(20)? * 60 + part(23)?);
+    kyiv::from_unix((date.days() * 1440 + hh * 60 + mm - shift) * 60).map(|n| n.abs_min())
 }
 
 fn pick<'a>(found: &'a [Json], typed: &str, max: usize) -> Vec<&'a Json> {
@@ -168,7 +256,7 @@ fn whole_place(http: &Http, id: u32, name: &str) -> Result<Vec<AddrRow>, LookupE
         }
         let j = get_json(http, &format!("{POWER}/pw_accounts?city.id={id}&page={page}"))?;
         if page == 1 && num(&j, "hydra:totalItems").is_some_and(|n| n as usize > VILLAGE_ROWS) {
-            return Err(LookupError::Other(format!("{name} — великий населений пункт, вкажіть вулицю")));
+            return Err(LookupError::Other(format!("{name} - великий населений пункт, вкажіть вулицю")));
         }
         let got = members(&j);
         if got.is_empty() {
@@ -196,17 +284,6 @@ fn to_rows(accounts: &[Json], city: &str, street: &str) -> Vec<AddrRow> {
 
 pub type Dated = (DayPlan, (Date, u32));
 
-fn date_at(s: &str) -> Option<Date> {
-    let b = s.as_bytes();
-    if b.len() < 10 || b[2] != b'.' || b[5] != b'.' {
-        return None;
-    }
-    let d: u32 = s.get(0..2)?.parse().ok()?;
-    let m: u32 = s.get(3..5)?.parse().ok()?;
-    let y: i32 = s.get(6..10)?.parse().ok()?;
-    ((1..=12).contains(&m) && (1..=31).contains(&d) && y > 2000).then(|| Date::new(y, m, d))
-}
-
 fn time_at(s: &str) -> Option<u32> {
     let b = s.as_bytes();
     if b.len() < 5 || b[2] != b':' {
@@ -218,7 +295,7 @@ fn time_at(s: &str) -> Option<u32> {
 }
 
 fn first_date(s: &str) -> Option<Date> {
-    s.char_indices().find_map(|(i, _)| date_at(&s[i..]))
+    s.char_indices().find_map(|(i, _)| Date::parse_dmy(&s[i..]))
 }
 
 fn first_time(s: &str) -> Option<u32> {
@@ -355,6 +432,66 @@ mod tests {
         let f = Lviv::default().poll(&http, true, &crate::kyiv::now()).unwrap();
         assert!(!f.days.is_empty());
         println!("{:?} {:?}", f.days.iter().map(|d| d.date).collect::<Vec<_>>(), f.published);
+    }
+
+    #[test]
+    fn reads_accidents() {
+        let row = |kind: &str, houses: &str, end: &str| {
+            format!(
+                r#"{{"city":{{"id":693,"name":"Львів"}},"street":{{"id":7,"name":"Зелена"}},"buildingNames":"{houses}",
+                "dateEvent":"2026-12-30T10:00:33+02:00","datePlanIn":{end},{kind},"koment":"не показувати"}}"#
+            )
+        };
+        let end = r#""2026-12-30T16:00:00+02:00""#;
+        let list = [
+            row(r#""typeOff":1"#, "1, 25, 2-А", end),
+            row(r#""typeOff":0,"switchSubReason":0"#, "7", end),
+            row(r#""typeOff":2"#, "9", end),
+            row(r#""typeOff":1,"switchSubReason":2"#, "11", end),
+            row(r#""typeOff":1,"switchSubReason":1"#, "13", "null"),
+            row(r#""typeOff":30"#, "15", end),
+        ]
+        .join(",");
+        let at =
+            |house: &str| Address {
+                city: "Львів".into(), street: "Зелена".into(), house: house.into(), queue: None
+            };
+        let now = Now::at(Date::new(2026, 12, 30), 12, 0);
+        for text in [format!("[{list}]"), format!(r#"{{"hydra:member":[{list}],"hydra:totalItems":6}}"#)] {
+            let j = Json::parse(&text).unwrap();
+            let rows: Vec<Row> = members(&j).iter().filter_map(accident).collect();
+            assert_eq!(rows.len(), 5);
+            let find = |house: &str| at_address(&rows, &at(house), &[], &now);
+            let o = find("2а").unwrap();
+            assert_eq!((o.cause, o.returns(&now)), (Cause::Emergency, "світло обіцяють о 16:00".into()));
+            assert_eq!(find("7").unwrap().cause, Cause::Planned);
+            assert_eq!((find("9"), find("11")), (None, None));
+            let grid = find("13").unwrap();
+            assert_eq!((grid.cause, grid.until, grid.sure()), (Cause::Grid, None, true));
+            assert!(!find("15").unwrap().sure());
+        }
+    }
+
+    #[test]
+    fn accident_times_are_kyiv_times() {
+        let day = Date::new(2026, 12, 17).days() * 1440;
+        assert_eq!(kyiv_minute("2026-12-17T12:00:33+02:00"), Some(day + 720));
+        assert_eq!(kyiv_minute("2026-12-17T10:00:33+00:00"), Some(day + 720));
+        assert_eq!(kyiv_minute("2026-07-17T12:00:33+03:00"), Some(Date::new(2026, 7, 17).days() * 1440 + 720));
+        assert_eq!(kyiv_minute(""), None);
+        assert_eq!(kyiv_minute("2026-12-17"), None);
+    }
+
+    #[test]
+    #[ignore]
+    fn live_check() {
+        let http = Http::new().unwrap();
+        let mut l = Lviv::default();
+        let at = Address { city: "Львів".into(), street: "Зелена".into(), ..Default::default() };
+        let local = l.check(&http, Some(&at), &kyiv::now()).map_err(|_| "the site did not answer").unwrap();
+        let places = &l.watched.as_ref().unwrap().1;
+        println!("{} places, outage {:?}", places.len(), local.outage);
+        assert!(!places.is_empty() && local.outage.is_some());
     }
 
     #[test]

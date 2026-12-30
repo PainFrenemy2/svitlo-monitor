@@ -1,4 +1,5 @@
 use crate::kyiv::{Date, Now};
+use crate::outage::Outage;
 
 pub const SLOTS: usize = 48;
 pub const SLOT_MIN: u32 = 30;
@@ -17,11 +18,22 @@ pub struct DayPlan {
     pub off: Vec<u64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Exempt {
+    pub date: Date,
+    pub queue: usize,
+    pub mask: u64,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Plan {
     pub days: Vec<DayPlan>,
     pub published: Option<(Date, u32)>,
     pub notice: Option<String>,
+    pub site_notice: Option<String>,
+    pub exempt: Vec<Exempt>,
+    pub outage: Option<Outage>,
+    pub heard: Vec<u64>,
 }
 
 impl Plan {
@@ -29,13 +41,57 @@ impl Plan {
         self.days.iter().find(|x| x.date == d)
     }
 
-    pub fn mask(&self, d: Date, q: usize) -> Option<u64> {
+    pub fn known_from(&self, today: Date) -> bool {
+        self.days.iter().any(|d| d.date >= today)
+    }
+
+    pub fn table(&self, d: Date, q: usize) -> Option<u64> {
         self.day(d).and_then(|x| x.off.get(q)).map(|m| m & ALL)
+    }
+
+    pub fn exempt(&self, d: Date, q: usize) -> bool {
+        self.table(d, q).is_some_and(|mask| mask != 0 && self.exempt.contains(&Exempt { date: d, queue: q, mask }))
+    }
+
+    pub fn mask(&self, d: Date, q: usize) -> Option<u64> {
+        if self.exempt(d, q) { Some(0) } else { self.table(d, q) }
+    }
+
+    pub fn judge(&mut self, day: Exempt, applies: bool) -> bool {
+        let known = self.exempt.contains(&day);
+        if known != applies {
+            return false;
+        }
+        self.exempt.retain(|e| (e.date, e.queue) != (day.date, day.queue));
+        if !applies {
+            self.exempt.push(day);
+        }
+        true
+    }
+
+    pub fn news(&mut self) -> Vec<String> {
+        const KEEP: usize = 6;
+        let hash = |text: &str| {
+            text.bytes().fold(0xcbf2_9ce4_8422_2325, |h: u64, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))
+        };
+        let mut fresh = Vec::new();
+        for text in [&self.notice, &self.site_notice].into_iter().flatten() {
+            let id = hash(text);
+            let known = self.heard.len();
+            self.heard.retain(|&h| h != id);
+            if self.heard.len() == known {
+                fresh.push(text.clone());
+            }
+            self.heard.push(id);
+        }
+        self.heard.drain(..self.heard.len().saturating_sub(KEEP));
+        fresh
     }
 
     pub fn prune(&mut self, today: Date) {
         let keep_from = today.add_days(-1);
         self.days.retain(|d| d.date >= keep_from);
+        self.exempt.retain(|e| e.date >= keep_from);
     }
 
     pub fn merge(&self, fresh: Vec<DayPlan>, today: Date) -> Vec<DayPlan> {
@@ -191,6 +247,46 @@ mod tests {
 
         let s = status(&plan(&[]), 0, &Now::at(d, 12, 0));
         assert_eq!(s.power, Power::Unknown);
+    }
+
+    #[test]
+    fn a_table_that_does_not_apply_here() {
+        let d = Date::new(2026, 12, 29);
+        let evening = bits(&[(34, 40)]);
+        let mut p = plan(&[(d, evening)]);
+        let here = Exempt { date: d, queue: 8, mask: evening };
+        let noon = Now::at(d, 12, 0);
+        assert!(p.judge(here, false));
+        assert!(!p.judge(here, false));
+        assert_eq!((p.mask(d, 8), p.table(d, 8), p.mask(d, 7)), (Some(0), Some(evening), Some(evening)));
+        assert_eq!((status(&p, 8, &noon).next_off, status(&p, 8, &noon).power), (None, Power::On));
+
+        p.days[0].off[8] = bits(&[(36, 42)]);
+        assert_eq!(p.mask(d, 8), Some(bits(&[(36, 42)])));
+        p.days[0].off[8] = evening;
+        assert!(p.judge(here, true));
+        assert_eq!(p.mask(d, 8), Some(evening));
+        assert!(!p.judge(here, true));
+
+        p.judge(here, false);
+        p.prune(d.add_days(2));
+        assert!(p.exempt.is_empty() && !p.known_from(d));
+    }
+
+    #[test]
+    fn a_notice_is_news_once() {
+        let mut p = Plan { notice: Some("Застосовано ГАВ".into()), ..Default::default() };
+        assert_eq!(p.news(), ["Застосовано ГАВ"]);
+        p.site_notice = p.notice.clone();
+        assert!(p.news().is_empty());
+        p.notice = None;
+        p.site_notice = Some("Графіки скасовано".into());
+        assert_eq!(p.news(), ["Графіки скасовано"]);
+        for i in 0..9 {
+            p.notice = Some(format!("Оголошення {i}"));
+            assert_eq!(p.news().len(), 1);
+        }
+        assert_eq!(p.heard.len(), 6);
     }
 
     #[test]

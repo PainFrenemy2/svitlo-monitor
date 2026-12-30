@@ -1,10 +1,10 @@
 use std::cell::RefCell;
 
-use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, HDC, SetDIBitsToDevice};
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::core::{BOOL, HSTRING, Interface, Result, w};
@@ -228,28 +228,6 @@ impl Gfx {
         }
     }
 
-    pub fn window_target(&self, hwnd: HWND, w: u32, h: u32, dpi: f32) -> Result<ID2D1HwndRenderTarget> {
-        unsafe {
-            let props = D2D1_RENDER_TARGET_PROPERTIES {
-                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
-                },
-                dpiX: dpi,
-                dpiY: dpi,
-                usage: D2D1_RENDER_TARGET_USAGE_NONE,
-                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
-            };
-            let hprops = D2D1_HWND_RENDER_TARGET_PROPERTIES {
-                hwnd,
-                pixelSize: D2D_SIZE_U { width: w.max(1), height: h.max(1) },
-                presentOptions: D2D1_PRESENT_OPTIONS_NONE,
-            };
-            self.d2d.CreateHwndRenderTarget(&props, &hprops)
-        }
-    }
-
     pub fn bolt(&self, x: f32, y: f32, s: f32) -> Result<ID2D1PathGeometry> {
         const PTS: [(f32, f32); 7] =
             [(9.5, 2.0), (16.5, 2.0), (13.0, 9.5), (18.0, 9.5), (8.5, 22.0), (11.0, 13.0), (6.0, 13.0)];
@@ -315,6 +293,31 @@ impl Offscreen {
         let rect = WICRect { X: 0, Y: 0, Width: self.w as i32, Height: self.h as i32 };
         unsafe { self.bmp.CopyPixels(&rect, self.w * 4, &mut buf)? };
         Ok(buf)
+    }
+
+    pub fn show(&self, dc: HDC) -> Result<()> {
+        let (w, h) = (self.w as i32, self.h as i32);
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        unsafe {
+            let lock = self.bmp.Lock(&WICRect { X: 0, Y: 0, Width: w, Height: h }, WICBitmapLockRead.0 as u32)?;
+            let (mut size, mut data) = (0u32, std::ptr::null_mut());
+            lock.GetDataPointer(&mut size, &mut data)?;
+            if size >= self.w * self.h * 4 {
+                SetDIBitsToDevice(dc, 0, 0, self.w, self.h, 0, 0, 0, self.h, data as *const _, &info, DIB_RGB_COLORS);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -486,6 +489,51 @@ impl<'a> Canvas<'a> {
         if let Ok(g) = self.g.bolt(x + (s - bs) / 2.0, y + (s - bs) / 2.0, bs) {
             let g: ID2D1Geometry = g.cast().unwrap();
             self.geometry_gradient(&g, r, Color::hex(0xFFE866), Color::hex(0xFFB000));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetPixel, HGDIOBJ, SelectObject,
+    };
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+
+    use super::*;
+
+    #[test]
+    fn a_frame_reaches_the_window_upright() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let g = Gfx::new().unwrap();
+            let off = g.offscreen(40, 20, 192.0).unwrap();
+            let c = Canvas::new(&off.rt, &g).unwrap();
+            off.rt.BeginDraw();
+            c.fill(Rect::new(0.0, 0.0, 20.0, 5.0), Color::hex(0xFF8000));
+            c.fill(Rect::new(0.0, 5.0, 20.0, 5.0), Color::hex(0x0040FF));
+            off.rt.EndDraw(None, None).unwrap();
+
+            let dc = CreateCompatibleDC(None);
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: 40,
+                    biHeight: 20,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let bmp = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+            let old = SelectObject(dc, HGDIOBJ(bmp.0));
+            off.show(dc).unwrap();
+            assert_eq!([GetPixel(dc, 2, 2).0, GetPixel(dc, 37, 17).0], [0x0080FF, 0xFF4000]);
+            SelectObject(dc, old);
+            let _ = DeleteObject(HGDIOBJ(bmp.0));
+            let _ = DeleteDC(dc);
         }
     }
 }

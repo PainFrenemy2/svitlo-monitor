@@ -3,7 +3,8 @@ pub mod volyn;
 
 use crate::kyiv::Now;
 use crate::net::Http;
-use crate::schedule::DayPlan;
+use crate::outage::{Address, Outage};
+use crate::schedule::{DayPlan, Exempt};
 
 pub struct Region {
     pub id: &'static str,
@@ -74,9 +75,18 @@ pub enum LookupError {
     Other(String),
 }
 
+#[derive(Default)]
+pub struct Local {
+    pub outage: Option<Option<Outage>>,
+    pub notice: Option<String>,
+    pub applies: Vec<(Exempt, bool)>,
+    pub next_secs: u64,
+}
+
 pub trait Provider: Send {
     fn poll(&mut self, http: &Http, force: bool, now: &Now) -> Result<Fetched, String>;
     fn lookup(&self, http: &Http, city: &str, street: &str) -> Result<Vec<AddrRow>, LookupError>;
+    fn check(&mut self, http: &Http, at: Option<&Address>, now: &Now) -> Result<Local, LookupError>;
 }
 
 pub fn make(region_id: &str) -> Option<Box<dyn Provider>> {
@@ -103,29 +113,41 @@ pub fn lookup_url(region_id: &str) -> &'static str {
     }
 }
 
+fn cyrillic(c: char) -> char {
+    match c {
+        'a' => 'а',
+        'c' => 'с',
+        'e' => 'е',
+        'i' => 'і',
+        'o' => 'о',
+        'p' => 'р',
+        'x' => 'х',
+        'y' => 'у',
+        '\'' | '`' | 'ʼ' | '‘' => '’',
+        _ => c,
+    }
+}
+
+pub fn plain(s: &str) -> String {
+    let words: Vec<String> =
+        s.split_whitespace().map(|w| w.chars().flat_map(char::to_lowercase).map(cyrillic).collect()).collect();
+    words.join(" ")
+}
+
+pub fn same_name(a: &str, b: &str) -> bool {
+    plain(a) == plain(b)
+}
+
 fn norm_house(s: &str) -> String {
-    s.to_lowercase()
-        .trim_start_matches("буд.")
-        .trim_start_matches("буд")
-        .chars()
-        .filter(|c| !c.is_whitespace() && *c != '"' && *c != '\'')
-        .map(|c| match c {
-            'a' => 'а',
-            'e' => 'е',
-            'o' => 'о',
-            'c' => 'с',
-            'p' => 'р',
-            'x' => 'х',
-            'i' => 'і',
-            'b' => 'б',
-            _ => c,
-        })
-        .collect()
+    let s: String = plain(s).chars().filter(|c| !c.is_whitespace() && !matches!(c, '"' | '’')).collect();
+    let s: Vec<char> = s.trim_start_matches("буд").trim_start_matches('.').chars().collect();
+    let hyphen_before_letter = |i: usize| s[i] == '-' && s.get(i + 1).is_some_and(|n| n.is_alphabetic());
+    (0..s.len()).filter(|&i| !hyphen_before_letter(i)).map(|i| if s[i] == 'b' { 'б' } else { s[i] }).collect()
 }
 
 pub fn house_matches(houses: &str, house: &str) -> bool {
     let h = norm_house(house);
-    !h.is_empty() && houses.split(',').any(|tok| norm_house(tok) == h)
+    !h.is_empty() && houses.split(',').chain(houses.split(", ")).any(|tok| norm_house(tok) == h)
 }
 
 pub const STREET_PARTS: [&str; 6] = ["а", "о", "и", "е", "і", "у"];
@@ -156,7 +178,7 @@ pub fn sort_rows(rows: &mut [AddrRow]) {
     rows.sort_by_cached_key(|r| (abc_key(&r.city), abc_key(&r.street)));
 }
 
-fn abc_key(s: &str) -> Vec<u32> {
+pub fn abc_key(s: &str) -> Vec<u32> {
     const ABC: &str = "абвгґдеєжзиіїйклмнопрстуфхцчшщьюя";
     s.chars()
         .flat_map(char::to_lowercase)
@@ -296,6 +318,12 @@ mod tests {
         assert!(house_matches("13, 13  А, 13А", "13a"));
         assert!(!house_matches("13, 13  А, 13А", "1"));
         assert!(!house_matches("1, 3", ""));
+        assert!(house_matches("15, 63, 63-А", "63 а"));
+        assert!(house_matches("22 а, 24", "22-А"));
+        assert!(!house_matches("13-14", "1314"));
+        assert!(house_matches("2, 18,20, 5/20", "18,20"));
+        assert!(house_matches("2, 18,20, 5/20", "20"));
+        assert!(!house_matches("2, 18,20, 5/20", "5"));
     }
 
     #[test]
@@ -327,6 +355,14 @@ mod tests {
         let town: Vec<AddrRow> = (0..=VILLAGE_ROWS).map(|i| row("Миру", &i.to_string(), Some(6))).collect();
         assert_eq!(verdict(&town, "", ""), Verdict::Ambiguous);
         assert_eq!(verdict(&town, "Миру", "7"), Verdict::Queue(6));
+    }
+
+    #[test]
+    fn names_with_lookalike_letters() {
+        assert!(same_name("Володимир\u{63}ький", "володимирський"));
+        assert!(same_name("В'їзна", "В’їзна"));
+        assert!(same_name(" Лесі  Українки", "лесі українки"));
+        assert!(!same_name("Луцьк", "Прилуцьке"));
     }
 
     #[test]

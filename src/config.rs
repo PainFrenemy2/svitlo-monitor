@@ -2,7 +2,9 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use crate::kyiv::Date;
-use crate::schedule::{DayPlan, Plan, QUEUES, queue_index};
+use crate::outage::Address;
+use crate::providers::place_name;
+use crate::schedule::{DayPlan, Exempt, Plan, QUEUES, queue_index};
 
 pub const MAX_QUEUES: usize = 6;
 
@@ -233,7 +235,7 @@ impl Config {
         let b = |x: bool| if x { "1" } else { "0" };
         let queues: Vec<&str> = self.queues.iter().map(|&q| QUEUES[q]).collect();
         format!(
-            "; Світло — налаштування\nregion={}\nqueues={}\ncity={}\nstreet={}\nhouse={}\naddr_queue={}\naddr_pending={}\n\
+            "; Світло - налаштування\nregion={}\nqueues={}\ncity={}\nstreet={}\nhouse={}\naddr_queue={}\naddr_pending={}\n\
              address_checked={}\nwarn={}\nwarn_min={}\nnotify_return={}\nnotify_changes={}\nmonitor={}\n\
              taskbar_label={}\nauto_update={}\nupdate_offered={}\ntray_promoted={}\n",
             clean(&self.region),
@@ -257,7 +259,18 @@ impl Config {
     }
 
     pub fn address(&self) -> String {
-        [self.city.trim(), self.street.trim()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ")
+        let parts = [self.city.trim(), self.street.trim(), self.house.trim()];
+        parts.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ")
+    }
+
+    pub fn watched(&self) -> Option<Address> {
+        let at = Address {
+            city: place_name(&self.city),
+            street: self.street.trim().to_string(),
+            house: self.house.trim().to_string(),
+            queue: self.addr_queue,
+        };
+        (!at.city.is_empty() && (!at.whole_place() || at.queue.is_some())).then_some(at)
     }
 
     pub fn apply_address_queue(&mut self, q: usize) -> AddrOutcome {
@@ -295,7 +308,7 @@ pub enum AddrOutcome {
     Already,
 }
 
-pub fn save_plan(plan: &Plan, region: &str) {
+fn plan_text(plan: &Plan, region: &str) -> String {
     let mut text = format!("region={region}\n");
     if let Some((d, m)) = plan.published {
         text.push_str(&format!("published={} {m}\n", d.iso()));
@@ -304,11 +317,24 @@ pub fn save_plan(plan: &Plan, region: &str) {
         let masks: Vec<String> = d.off.iter().map(|m| format!("{m:x}")).collect();
         text.push_str(&format!("day={} {}\n", d.date.iso(), masks.join(",")));
     }
-    let _ = write_atomic(&plan_path(), &text);
+    for e in &plan.exempt {
+        text.push_str(&format!("exempt={} {} {:x}\n", e.date.iso(), QUEUES[e.queue], e.mask));
+    }
+    for id in &plan.heard {
+        text.push_str(&format!("heard={id:x}\n"));
+    }
+    text
+}
+
+pub fn save_plan(plan: &Plan, region: &str) {
+    let _ = write_atomic(&plan_path(), &plan_text(plan, region));
 }
 
 pub fn load_plan(region: &str) -> Option<Plan> {
-    let text = std::fs::read_to_string(plan_path()).ok()?;
+    parse_plan(&std::fs::read_to_string(plan_path()).ok()?, region)
+}
+
+fn parse_plan(text: &str, region: &str) -> Option<Plan> {
     let mut plan = Plan::default();
     for line in text.lines() {
         let Some((k, v)) = line.split_once('=') else { continue };
@@ -324,6 +350,12 @@ pub fn load_plan(region: &str) -> Option<Plan> {
                 if off.len() == QUEUES.len() {
                     plan.days.push(DayPlan { date: Date::parse(d)?, off });
                 }
+            }
+            "heard" => plan.heard.extend(u64::from_str_radix(v, 16)),
+            "exempt" => {
+                let mut v = v.split(' ');
+                let (date, queue) = (Date::parse(v.next()?)?, queue_index(v.next()?)?);
+                plan.exempt.push(Exempt { date, queue, mask: u64::from_str_radix(v.next()?, 16).ok()? });
             }
             _ => {}
         }
@@ -355,6 +387,37 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(Config::parse(&c.to_ini()), c);
+    }
+
+    #[test]
+    fn plan_round_trips() {
+        let d = Date::new(2026, 12, 29);
+        let day = |date, mask| DayPlan { date, off: vec![mask; 12] };
+        let plan = Plan {
+            days: vec![day(d, 0b111 << 37), day(d.add_days(1), 0)],
+            published: Some((d, 820)),
+            exempt: vec![Exempt { date: d, queue: 8, mask: 0b111 << 37 }],
+            heard: vec![7, u64::MAX],
+            ..Default::default()
+        };
+        let text = plan_text(&plan, "volyn");
+        assert_eq!(parse_plan(&text, "volyn"), Some(plan));
+        assert_eq!(parse_plan(&text, "lviv"), None);
+    }
+
+    #[test]
+    fn watches_an_address_it_can_place() {
+        let c = |city: &str, street: &str, q| Config {
+            city: city.into(),
+            street: street.into(),
+            addr_queue: q,
+            ..Config::default()
+        };
+        assert_eq!(c("", "", None).watched(), None);
+        assert_eq!(c("Луцьк", "", None).watched(), None);
+        assert_eq!(c("м. Луцьк", " Шевченка ", None).watched().unwrap().city, "Луцьк");
+        let village = c("с. Видричі", "", Some(6)).watched().unwrap();
+        assert!(village.whole_place() && village.queue == Some(6));
     }
 
     #[test]

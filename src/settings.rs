@@ -121,7 +121,7 @@ pub struct Model<'a> {
 
 pub fn monitor_choice(cfg: &Config, mons: &[Monitor]) -> String {
     if cfg.monitor == "auto" {
-        return "Автоматично — біля значка".into();
+        return "Автоматично - біля значка".into();
     }
     match mons.iter().position(|m| m.device.eq_ignore_ascii_case(&cfg.monitor)) {
         Some(i) => {
@@ -131,7 +131,7 @@ pub fn monitor_choice(cfg: &Config, mons: &[Monitor]) -> String {
             }
             s
         }
-        None => "Недоступний — автоматично".into(),
+        None => "Недоступний - автоматично".into(),
     }
 }
 
@@ -149,7 +149,7 @@ pub fn label_choice(cfg: &Config, mons: &[Monitor]) -> String {
                 }
                 s
             }
-            None => "Недоступний — основний".into(),
+            None => "Недоступний - основний".into(),
         },
     }
 }
@@ -171,7 +171,7 @@ fn queue_card(ui: &mut Ui<Hit>, m: &Model) {
     let title = if cfg.queues.len() > 1 { "Ваші черги" } else { "Ваша черга" };
     ui.text(title, Rect::new(IX, 42.0, IW, 26.0), Font::display(18.0, 600), p.text, Align::Start);
     ui.text(
-        "Можна позначити кілька — наприклад, дім і роботу",
+        "Можна позначити кілька - наприклад, дім і роботу",
         Rect::new(IX, 70.0, IW, 18.0),
         SMALL,
         p.text2,
@@ -183,7 +183,7 @@ fn queue_card(ui: &mut Ui<Hit>, m: &Model) {
     ui.dropdown(region_rect(), &format!("{} · {}", region.name, region.company), Hit::Region);
 
     ui.text(
-        "Підчерга — натисніть, щоб додати або прибрати",
+        "Підчерга - натисніть, щоб додати або прибрати",
         Rect::new(IX, 168.0, IW, 16.0),
         SMALL,
         p.text2,
@@ -202,7 +202,7 @@ fn queue_card(ui: &mut Ui<Hit>, m: &Model) {
         qs @ [_, _, ..] => {
             let names = qs.iter().map(|&q| QUEUES[q]).collect::<Vec<_>>().join(", ");
             if qs.len() >= MAX_QUEUES {
-                format!("Стежимо за: {names} — це максимум")
+                format!("Стежимо за: {names} - це максимум")
             } else {
                 format!("Стежимо за: {names}")
             }
@@ -216,7 +216,7 @@ fn queue_card(ui: &mut Ui<Hit>, m: &Model) {
                     format!("Сьогодні для {}: {}", QUEUES[q], fmt::intervals(&iv))
                 }
             }
-            None => format!("Графік для {} на сьогодні ще не завантажено", QUEUES[q]),
+            None => format!("Графіка для {} на сьогодні ще немає", QUEUES[q]),
         },
     };
     ui.icon(glyph::CLOCK, Rect::new(IX, 272.0, 16.0, 18.0), 12.0, p.text3);
@@ -282,11 +282,11 @@ fn lookup_status(ui: &mut Ui<Hit>, m: &Model, r: Rect) {
             Verdict::Queue(q) => {
                 let q = *q;
                 let text = match outcome {
-                    Some(AddrOutcome::Added) => format!("Знайдено чергу {} — додано", QUEUES[q]),
+                    Some(AddrOutcome::Added) => format!("Знайдено чергу {} - додано", QUEUES[q]),
                     Some(AddrOutcome::Replaced(old)) => {
                         format!("Черга адреси тепер {} (була {})", QUEUES[q], QUEUES[*old])
                     }
-                    Some(AddrOutcome::Already) => format!("Знайдено: черга {} — вже обрана", QUEUES[q]),
+                    Some(AddrOutcome::Already) => format!("Знайдено: черга {} - вже обрана", QUEUES[q]),
                     _ => format!("Знайдено й обрано чергу {}", QUEUES[q]),
                 };
                 if m.cfg.queues.len() > 1 && m.cfg.queues.contains(&q) {
@@ -303,9 +303,9 @@ fn lookup_status(ui: &mut Ui<Hit>, m: &Model, r: Rect) {
                 let text = match result_list(m.lookup, &m.cfg.street) {
                     Some(ResultList::Groups(g)) => match g[0].queue {
                         Some(q) if g[0].rows * 10 >= rows.len() * 6 => {
-                            format!("Здебільшого {} — оберіть або вкажіть вулицю", QUEUES[q])
+                            format!("Здебільшого {} - оберіть або вкажіть вулицю", QUEUES[q])
                         }
-                        _ => "Кілька черг — оберіть або вкажіть вулицю".into(),
+                        _ => "Кілька черг - оберіть або вкажіть вулицю".into(),
                     },
                     _ => {
                         let what = if m.cfg.house.trim().is_empty() {
@@ -319,7 +319,7 @@ fn lookup_status(ui: &mut Ui<Hit>, m: &Model, r: Rect) {
                 (Some(glyph::INFO), p.text2, text)
             }
             Verdict::NotFound => {
-                (Some(glyph::WARNING), p.orange, "Нічого не знайдено — спробуйте частину назви".into())
+                (Some(glyph::WARNING), p.orange, "Нічого не знайдено - спробуйте частину назви".into())
             }
         },
         Lookup::Blocked => (Some(glyph::WARNING), p.orange, "Сайт обленерго пускає лише браузери".into()),
@@ -682,7 +682,7 @@ impl App {
             let Ok(hwnd) = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 CLASS,
-                w!("Світло — налаштування"),
+                w!("Світло - налаштування"),
                 style,
                 x,
                 y,
@@ -743,6 +743,16 @@ impl App {
             self.settings = Some(Box::new(settings));
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
+        }
+    }
+
+    pub fn open_address(&mut self) {
+        self.open_settings();
+        let missing = if self.cfg.street.trim().is_empty() { 1 } else { 2 };
+        if let Some(s) = self.settings.as_ref() {
+            unsafe {
+                let _ = SetFocus(Some(s.edits[missing]));
+            }
         }
     }
 
@@ -808,6 +818,7 @@ impl App {
             self.cfg.address_checked = crate::kyiv::now().date.iso();
         }
         self.cfg.save();
+        self.watch_address(false);
         let state = match result {
             Ok(rows) => {
                 let v = verdict(&rows, &self.cfg.street, &self.cfg.house);
@@ -930,7 +941,7 @@ impl App {
                     .iter()
                     .map(|r| {
                         let label =
-                            if r.supported { r.name.to_string() } else { format!("{} — незабаром", r.name) };
+                            if r.supported { r.name.to_string() } else { format!("{} - незабаром", r.name) };
                         (label, r.supported, r.id == self.cfg.region)
                     })
                     .collect();
@@ -943,18 +954,19 @@ impl App {
                         self.sync.busy = true;
                         let _ = self.worker.send(Cmd::SetRegion(id.to_string()));
                         self.set_queues(Vec::new());
+                        self.watch_address(true);
                     }
                 }
             }
             Hit::Monitor => {
                 let mons = sys::monitors();
                 let mut items =
-                    vec![("Автоматично — біля значка в треї".to_string(), true, self.cfg.monitor == "auto")];
+                    vec![("Автоматично - біля значка в треї".to_string(), true, self.cfg.monitor == "auto")];
                 items.push((String::new(), true, false));
                 for (i, m) in mons.iter().enumerate() {
                     let (w, h) = m.resolution();
                     let primary = if m.primary { ", основний" } else { "" };
-                    let label = format!("{} — {w}×{h}{primary}", sys::monitor_label(&mons, i));
+                    let label = format!("{} - {w}×{h}{primary}", sys::monitor_label(&mons, i));
                     items.push((label, true, m.device.eq_ignore_ascii_case(&self.cfg.monitor)));
                 }
                 if let Some(i) = self.popup_menu(hwnd, monitor_rect(), &items) {
@@ -978,10 +990,10 @@ impl App {
                     let name = sys::monitor_label(&mons, i);
                     let (label, value) = match (m.primary, has_bar) {
                         (true, _) if mons.len() < 2 => ("Біля годинника".to_string(), LabelOn::Main),
-                        (true, _) => (format!("{name} — {w}×{h}, основний"), LabelOn::Main),
-                        (false, true) => (format!("{name} — {w}×{h}"), LabelOn::Monitor(m.device.clone())),
+                        (true, _) => (format!("{name} - {w}×{h}, основний"), LabelOn::Main),
+                        (false, true) => (format!("{name} - {w}×{h}"), LabelOn::Monitor(m.device.clone())),
                         (false, false) => {
-                            (format!("{name} — немає панелі завдань"), LabelOn::Monitor(m.device.clone()))
+                            (format!("{name} - немає панелі завдань"), LabelOn::Monitor(m.device.clone()))
                         }
                     };
                     items.push((label, has_bar, self.cfg.taskbar_label == value));

@@ -1,6 +1,4 @@
-use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, LPARAM, RECT};
-use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
-use windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget;
+use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -8,7 +6,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, IDC_ARROW, IDC_HAND, LoadCursorW, SetCursor};
 
-use crate::gfx::{Canvas, Gfx, Rect};
+use crate::gfx::{Canvas, Gfx, Offscreen, Rect};
 use crate::theme::Palette;
 use crate::ui::Ui;
 
@@ -18,7 +16,7 @@ pub fn lparam_xy(lp: LPARAM) -> (i32, i32) {
 
 pub struct Surface<H: Copy + PartialEq> {
     pub hwnd: HWND,
-    rt: Option<ID2D1HwndRenderTarget>,
+    frame: Option<Offscreen>,
     pub dpi: u32,
     pub hover: Option<H>,
     pub pressed: Option<H>,
@@ -30,7 +28,7 @@ pub struct Surface<H: Copy + PartialEq> {
 impl<H: Copy + PartialEq> Surface<H> {
     pub fn new(hwnd: HWND) -> Self {
         let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
-        Surface { hwnd, rt: None, dpi, hover: None, pressed: None, mouse: None, zones: Vec::new(), tracking: false }
+        Surface { hwnd, frame: None, dpi, hover: None, pressed: None, mouse: None, zones: Vec::new(), tracking: false }
     }
 
     pub fn scale(&self) -> f32 {
@@ -52,25 +50,23 @@ impl<H: Copy + PartialEq> Surface<H> {
     pub fn paint(&mut self, g: &Gfx, p: &Palette, draw: impl FnOnce(&mut Ui<H>)) {
         unsafe {
             let mut ps = PAINTSTRUCT::default();
-            BeginPaint(self.hwnd, &mut ps);
-            if self.rt.is_none() {
-                let (w, h) = self.client_px();
-                self.rt = g.window_target(self.hwnd, w, h, self.dpi as f32).ok();
-            }
-            if let Some(rt) = self.rt.clone()
-                && let Ok(c) = Canvas::new(&rt, g)
+            let dc = BeginPaint(self.hwnd, &mut ps);
+            let (w, h) = self.client_px();
+            let frame = self.frame.take().filter(|f| (f.w, f.h) == (w, h));
+            let frame = frame.or_else(|| g.offscreen(w, h, self.dpi as f32).ok());
+            if let Some(f) = frame
+                && let Ok(c) = Canvas::new(&f.rt, g)
             {
-                rt.BeginDraw();
+                f.rt.BeginDraw();
                 let mut ui = Ui::new(Some(&c), g, p);
                 ui.hover = self.hover;
                 ui.pressed = self.pressed;
                 ui.mouse = self.mouse;
                 draw(&mut ui);
                 self.zones = std::mem::take(&mut ui.zones);
-                if let Err(e) = rt.EndDraw(None, None)
-                    && e.code() == D2DERR_RECREATE_TARGET
-                {
-                    self.rt = None;
+                if f.rt.EndDraw(None, None).and_then(|_| f.show(dc)).is_ok() {
+                    drop(c);
+                    self.frame = Some(f);
                 }
             }
             let _ = EndPaint(self.hwnd, &ps);
@@ -84,21 +80,13 @@ impl<H: Copy + PartialEq> Surface<H> {
     }
 
     pub fn resized(&mut self) {
-        let (w, h) = self.client_px();
-        if let Some(rt) = &self.rt {
-            unsafe {
-                if rt.Resize(&D2D_SIZE_U { width: w, height: h }).is_err() {
-                    self.rt = None;
-                }
-            }
-        }
+        self.frame = None;
+        self.invalidate();
     }
 
     pub fn set_dpi(&mut self, dpi: u32) {
         self.dpi = dpi.max(96);
-        if let Some(rt) = &self.rt {
-            unsafe { rt.SetDpi(self.dpi as f32, self.dpi as f32) };
-        }
+        self.frame = None;
     }
 
     fn find(&self, x: f32, y: f32) -> Option<H> {

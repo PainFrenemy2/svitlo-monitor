@@ -6,18 +6,22 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 use crate::kyiv;
 use crate::net::Http;
-use crate::providers::{self, AddrRow, Fetched, LookupError};
+use crate::outage::Address;
+use crate::providers::{self, AddrRow, Fetched, Local, LookupError};
 use crate::update::{self, Found};
 
 pub const WM_WORKER: u32 = WM_APP + 2;
 
 pub const POLL_SECS: u64 = 30;
 const RETRY_SECS: [u64; 5] = [5, 10, 20, 40, 60];
+const RECHECK_SECS: u64 = 600;
+const BLOCKED_SECS: u64 = 3600;
 
 pub enum Cmd {
     Refresh,
     SetRegion(String),
     Lookup { id: u32, city: String, street: String },
+    Watch { id: u32, at: Option<Address> },
     CheckUpdate,
     Quit,
 }
@@ -26,6 +30,7 @@ pub enum Event {
     Synced(Fetched),
     Failed { error: String, retry_secs: u64 },
     Lookup { id: u32, result: Result<Vec<AddrRow>, LookupError> },
+    Local { id: u32, local: Local },
     Update(Result<Option<Found>, String>),
 }
 
@@ -59,14 +64,20 @@ fn run(rx: Receiver<Cmd>, t: Target, region: String) {
         Err(error) => return post(t, Event::Failed { error, retry_secs: 0 }),
     };
     let mut provider = providers::make(&region);
+    let mut watch: (u32, Option<Address>) = (0, None);
+    let mut days = Vec::new();
     let mut due = Instant::now();
+    let mut check_due = due;
     let mut failures = 0usize;
     loop {
-        let force = match rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
-            Ok(Cmd::Refresh) => true,
+        let mut force = false;
+        let next = if watch.0 > 0 { due.min(check_due) } else { due };
+        match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
+            Ok(Cmd::Refresh) => force = true,
             Ok(Cmd::SetRegion(r)) => {
                 provider = providers::make(&r);
-                true
+                watch.1 = None;
+                force = true;
             }
             Ok(Cmd::Lookup { id, city, street }) => {
                 let result = match &provider {
@@ -76,13 +87,18 @@ fn run(rx: Receiver<Cmd>, t: Target, region: String) {
                 post(t, Event::Lookup { id, result });
                 continue;
             }
+            Ok(Cmd::Watch { id, at }) => {
+                watch = (id, at);
+                check_due = Instant::now();
+                continue;
+            }
             Ok(Cmd::CheckUpdate) => {
                 post(t, Event::Update(update::check(&http)));
                 continue;
             }
             Ok(Cmd::Quit) | Err(RecvTimeoutError::Disconnected) => return,
-            Err(RecvTimeoutError::Timeout) => false,
-        };
+            Err(RecvTimeoutError::Timeout) => {}
+        }
         let Some(p) = provider.as_mut() else {
             post(
                 t,
@@ -91,20 +107,39 @@ fn run(rx: Receiver<Cmd>, t: Target, region: String) {
                 },
             );
             due = Instant::now() + Duration::from_secs(3600);
+            check_due = due;
             continue;
         };
-        match p.poll(&http, force, &kyiv::now()) {
-            Ok(f) => {
-                failures = 0;
-                due = Instant::now() + Duration::from_secs(POLL_SECS);
-                post(t, Event::Synced(f));
+        if force || due <= Instant::now() {
+            match p.poll(&http, force, &kyiv::now()) {
+                Ok(f) => {
+                    if failures > 0 || f.days != days {
+                        days.clone_from(&f.days);
+                        check_due = Instant::now();
+                    }
+                    failures = 0;
+                    due = Instant::now() + Duration::from_secs(POLL_SECS);
+                    post(t, Event::Synced(f));
+                }
+                Err(error) => {
+                    let retry_secs = RETRY_SECS[failures.min(RETRY_SECS.len() - 1)];
+                    failures += 1;
+                    due = Instant::now() + Duration::from_secs(retry_secs);
+                    post(t, Event::Failed { error, retry_secs });
+                }
             }
-            Err(error) => {
-                let retry_secs = RETRY_SECS[failures.min(RETRY_SECS.len() - 1)];
-                failures += 1;
-                due = Instant::now() + Duration::from_secs(retry_secs);
-                post(t, Event::Failed { error, retry_secs });
-            }
+        }
+        if watch.0 > 0 && (force || check_due <= Instant::now()) {
+            let wait = match p.check(&http, watch.1.as_ref(), &kyiv::now()) {
+                Ok(local) => {
+                    let wait = local.next_secs;
+                    post(t, Event::Local { id: watch.0, local });
+                    wait
+                }
+                Err(LookupError::Blocked) => BLOCKED_SECS,
+                Err(LookupError::Other(_)) => RECHECK_SECS,
+            };
+            check_due = Instant::now() + Duration::from_secs(wait);
         }
     }
 }

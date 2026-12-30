@@ -65,6 +65,17 @@ impl Date {
         Some(Date { y, m, d })
     }
 
+    pub fn parse_dmy(s: &str) -> Option<Self> {
+        let b = s.as_bytes();
+        if b.len() < 10 || !matches!((b[2], b[5]), (b'.', b'.') | (b'-', b'-')) {
+            return None;
+        }
+        let d = s.get(0..2)?.parse().ok()?;
+        let m = s.get(3..5)?.parse().ok()?;
+        let y = s.get(6..10)?.parse().ok()?;
+        ((1..=12).contains(&m) && (1..=31).contains(&d) && y > 2000).then_some(Date { y, m, d })
+    }
+
     pub fn iso(self) -> String {
         format!("{:04}-{:02}-{:02}", self.y, self.m, self.d)
     }
@@ -169,6 +180,10 @@ mod tests {
         assert_eq!(Date::parse("2026-12-14T22:10:54+00:00"), Some(Date::new(2026, 12, 14)));
         assert_eq!(Date::parse("2026-13-14"), None);
         assert_eq!(Date::parse("bad"), None);
+        assert_eq!(Date::parse_dmy("30-12-2026 18:00"), Some(Date::new(2026, 12, 30)));
+        assert_eq!(Date::parse_dmy("28.12.2026 будуть"), Some(Date::new(2026, 12, 28)));
+        assert_eq!(Date::parse_dmy("28.13.2026"), None);
+        assert_eq!(Date::parse_dmy("28.12-2026"), None);
     }
 
     #[test]

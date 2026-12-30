@@ -14,8 +14,9 @@ use crate::flyout::{self, Flyout};
 use crate::gfx::Gfx;
 use crate::kyiv::{self, Now};
 use crate::label::{self, ClockFinder, Label};
-use crate::notify::{Notifier, Toast};
-use crate::providers::{self, AddrRow, LookupError, Verdict};
+use crate::notify::{Notifier, Toast, announcement};
+use crate::outage::{Address, Outage};
+use crate::providers::{self, AddrRow, Local, LookupError, Verdict};
 use crate::schedule::{Plan, Power, QUEUES, status};
 use crate::settings::{self, Settings};
 use crate::setup;
@@ -34,6 +35,9 @@ pub const WM_LABEL_CLOCK: u32 = WM_APP + 6;
 const TIMER_TICK: usize = 1;
 const TIMER_PROMOTE: usize = 2;
 const TIMER_TOAST: usize = 3;
+const TIMER_NEWS: usize = 4;
+const NEWS_WAIT_MS: u32 = 20_000;
+const TRIM_SECS: i64 = 600;
 
 const NIN_SELECT: u32 = 0x400;
 const NIN_KEYSELECT: u32 = 0x401;
@@ -73,7 +77,10 @@ pub struct App {
     started: u64,
     promote_tries: u32,
     background_lookup: bool,
-    trimmed: bool,
+    watched: Option<Address>,
+    watch_seq: u32,
+    news_waiting: bool,
+    trimmed_at: i64,
 }
 
 pub enum Upgrade {
@@ -193,12 +200,16 @@ pub fn run(autostart: bool, updated: bool, installed: bool) {
             started: GetTickCount64(),
             promote_tries: 0,
             background_lookup: false,
-            trimmed: false,
+            watched: None,
+            watch_seq: 0,
+            news_waiting: false,
+            trimmed_at: 0,
             cfg,
         });
         APP.store(Box::into_raw(app), Ordering::Release);
         let app = try_app().unwrap();
         app.worker = worker::spawn(host, &app.cfg.region);
+        app.watch_address(true);
 
         if first_run {
             app.cfg.save();
@@ -217,7 +228,7 @@ pub fn run(autostart: bool, updated: bool, installed: bool) {
         if updated {
             app.queue_toast(Toast {
                 title: format!("Світло оновлено до {}", env!("CARGO_PKG_VERSION")),
-                body: "Черги й налаштування збережено. Що нового — на GitHub".into(),
+                body: "Черги й налаштування збережено. Що нового - на GitHub".into(),
                 icon: IconState::On,
                 url: Some(update::RELEASES),
             });
@@ -245,6 +256,9 @@ impl App {
     }
 
     fn queue_icon(&self, q: usize, now: &Now) -> IconState {
+        if self.plan.outage.as_ref().is_some_and(|o| o.covers(q, &self.cfg.queues)) {
+            return IconState::Off;
+        }
         let st = status(&self.plan, q, now);
         match st.power {
             Power::Unknown => IconState::Idle,
@@ -266,7 +280,10 @@ impl App {
     }
 
     fn icon_state(&self, now: &Now) -> IconState {
-        let states: Vec<IconState> = self.cfg.queues.iter().map(|&q| self.queue_icon(q, now)).collect();
+        let mut states: Vec<IconState> = self.cfg.queues.iter().map(|&q| self.queue_icon(q, now)).collect();
+        if self.plan.outage.as_ref().is_some_and(Outage::sure) {
+            states.push(IconState::Off);
+        }
         let soonest = states
             .iter()
             .filter_map(|s| match *s {
@@ -286,22 +303,29 @@ impl App {
     }
 
     fn tooltip(&self, now: &Now) -> String {
-        let warn = self.cfg.warn_min;
-        let mut tip = match self.cfg.queues.as_slice() {
-            [] => "Світло — оберіть свою чергу".to_string(),
-            _ if self.plan.days.is_empty() => "Світло — завантаження графіка…".to_string(),
-            [q] => {
-                let l = label::describe(&self.plan, *q, now, warn);
+        let queues = self.cfg.queues.as_slice();
+        let line = |q: usize| label::queue_line(&self.plan, q, queues, now, self.cfg.warn_min);
+        let outage = self.plan.outage.as_ref();
+        let covered = |q: &usize| outage.is_some_and(|o| o.covers(*q, queues));
+        let mut tip = match queues {
+            [] => "Світло - оберіть свою чергу".to_string(),
+            [q] if covered(q) || self.plan.known_from(now.date) => {
+                let l = line(*q);
                 format!("Світло · черга {}\n{} · {}", QUEUES[*q], l.title, l.detail)
             }
-            qs => {
+            qs if qs.iter().any(covered) || self.plan.known_from(now.date) => {
                 let mut s = "Світло".to_string();
                 for &q in qs {
-                    s.push_str(&format!("\n{} — {}", QUEUES[q], label::describe(&self.plan, q, now, warn).short));
+                    s.push_str(&format!("\n{} - {}", QUEUES[q], line(q).short));
                 }
                 s
             }
+            _ if self.sync.last_ok.is_none() => "Світло - завантаження графіка…".to_string(),
+            _ => "Світло\nГрафіка відключень зараз немає".to_string(),
         };
+        if let Some(o) = outage.filter(|_| !queues.iter().any(covered)) {
+            tip.push_str(&format!("\nЗа адресою: {}", o.short(now)));
+        }
         if self.sync.error.is_some() {
             tip.push_str("\nНемає зв'язку з сервером графіків");
         }
@@ -323,6 +347,9 @@ impl App {
 
     pub fn tick(&mut self) {
         let now = kyiv::now();
+        if self.plan.outage.as_ref().is_some_and(|o| !o.fresh(&now)) {
+            self.plan.outage = None;
+        }
         let toasts = self.notifier.tick(&self.plan, &self.cfg, &now);
         for t in toasts {
             self.queue_toast(t);
@@ -385,13 +412,32 @@ impl App {
             self.cfg.addr_queue = None;
         }
         self.cfg.save();
+        self.watch_address(false);
         self.queues_changed();
+    }
+
+    pub fn watch_address(&mut self, anew: bool) {
+        let at = self.cfg.watched();
+        if !anew && at == self.watched {
+            return;
+        }
+        let moved = !matches!((&self.watched, &at), (Some(a), Some(b)) if a.same_street(b));
+        if !anew && moved && !self.plan.exempt.is_empty() {
+            self.plan.exempt.clear();
+            config::save_plan(&self.plan, &self.cfg.region);
+        }
+        self.plan.outage = None;
+        self.notifier.forget_outage();
+        self.watch_seq += 1;
+        self.watched = at.clone();
+        let _ = self.worker.send(Cmd::Watch { id: self.watch_seq, at });
     }
 
     pub fn apply_address_queue(&mut self, q: usize) -> AddrOutcome {
         let outcome = self.cfg.apply_address_queue(q);
         self.cfg.address_checked = kyiv::now().date.iso();
         self.cfg.save();
+        self.watch_address(false);
         if outcome != AddrOutcome::Already {
             self.queues_changed();
         }
@@ -421,8 +467,13 @@ impl App {
                     self.plan.published = f.published;
                     self.plan.prune(now.date);
                     config::save_plan(&self.plan, &self.cfg.region);
-                    for t in self.notifier.plan_updated(&self.plan, &self.cfg, &now) {
-                        self.queue_toast(t);
+                    if self.watched.as_ref().is_some_and(|a| a.queue.is_some()) {
+                        self.news_waiting = true;
+                        unsafe {
+                            SetTimer(Some(self.host), TIMER_NEWS, NEWS_WAIT_MS, None);
+                        }
+                    } else {
+                        self.tell_news(&now);
                     }
                 }
                 self.tick();
@@ -430,9 +481,8 @@ impl App {
                 if changed {
                     self.refresh_settings();
                 }
-                if !self.trimmed && self.flyout.is_none() && self.settings.is_none() {
-                    self.trimmed = true;
-                    sys::trim_memory();
+                if now.unix - self.trimmed_at >= TRIM_SECS {
+                    self.trim();
                 }
             }
             Event::Failed { error, retry_secs } => {
@@ -442,9 +492,69 @@ impl App {
                 self.update_tray_at(&now);
                 self.refresh_flyout();
             }
+            Event::Local { id, local } if id == self.watch_seq => self.local_checked(local, &now),
+            Event::Local { .. } => {}
             Event::Update(result) => self.update_checked(result),
             Event::Lookup { id: 0, result } => self.background_lookup_done(result),
             Event::Lookup { id, result } => self.lookup_done(id, result),
+        }
+    }
+
+    fn local_checked(&mut self, local: Local, now: &Now) {
+        let mut judged = false;
+        for (day, applies) in local.applies {
+            judged |= self.plan.judge(day, applies);
+        }
+        if judged {
+            config::save_plan(&self.plan, &self.cfg.region);
+        }
+        let announced = self.plan.site_notice != local.notice;
+        self.plan.site_notice = local.notice;
+        if judged || announced || self.news_waiting {
+            self.tell_news(now);
+        }
+        if let Some(outage) = local.outage {
+            let old = std::mem::replace(&mut self.plan.outage, outage);
+            if let Some(t) = self.notifier.outage_changed(old.as_ref(), &self.plan, &self.cfg, now) {
+                self.queue_toast(t);
+            }
+        }
+        self.tick();
+        self.refresh_flyout();
+        if judged {
+            self.refresh_settings();
+        }
+    }
+
+    fn tell_news(&mut self, now: &Now) {
+        self.news_waiting = false;
+        unsafe {
+            let _ = KillTimer(Some(self.host), TIMER_NEWS);
+        }
+        let toasts = self.notifier.plan_updated(&self.plan, &self.cfg, now);
+        for t in toasts {
+            self.queue_toast(t);
+        }
+        let mut texts = self.plan.news();
+        if texts.is_empty() {
+            return;
+        }
+        config::save_plan(&self.plan, &self.cfg.region);
+        let days = [now.date, now.date.add_days(1)];
+        if self.cfg.queues.iter().any(|&q| days.iter().any(|&d| self.plan.exempt(d, q))) {
+            texts.retain(|t| self.plan.site_notice.as_ref() != Some(t));
+        }
+        if self.cfg.notify_changes {
+            for text in texts {
+                self.queue_toast(announcement(&text));
+            }
+        }
+    }
+
+    fn trim(&mut self) {
+        if self.flyout.is_none() && self.settings.is_none() {
+            self.trimmed_at = kyiv::now().unix;
+            sys::trim_memory();
         }
     }
 
@@ -481,7 +591,7 @@ impl App {
                         "додали до ваших черг"
                     };
                     self.queue_toast(Toast {
-                        title: format!("За вашою адресою — черга {}", QUEUES[q]),
+                        title: format!("За вашою адресою - черга {}", QUEUES[q]),
                         body: format!("{}: {what}", self.cfg.address()),
                         icon: IconState::On,
                         url: None,
@@ -497,7 +607,7 @@ impl App {
         {
             self.queue_toast(Toast {
                 title: format!("Ваша черга тепер {}", QUEUES[q]),
-                body: format!("За даними обленерго для адреси {} (раніше — {})", self.cfg.address(), QUEUES[old]),
+                body: format!("За даними обленерго для адреси {} (раніше - {})", self.cfg.address(), QUEUES[old]),
                 icon: IconState::On,
                 url: None,
             });
@@ -514,7 +624,7 @@ impl App {
             }
         }
         if self.flyout.is_none() && self.settings.is_none() {
-            sys::trim_memory();
+            self.trim();
             self.install_update();
         }
     }
@@ -548,7 +658,7 @@ impl App {
             self.cfg.update_offered = version.clone();
             self.cfg.save();
             self.queue_toast(Toast {
-                title: format!("Вийшла нова версія Світла — {version}"),
+                title: format!("Вийшла нова версія Світла - {version}"),
                 body: "Оновіть її вручну: натисніть, щоб завантажити з GitHub".into(),
                 icon: IconState::On,
                 url: Some(update::RELEASES),
@@ -670,6 +780,7 @@ impl App {
                         }
                     }
                 }
+                TIMER_NEWS => self.tell_news(&kyiv::now()),
                 TIMER_TOAST => {
                     unsafe {
                         let _ = KillTimer(Some(self.host), TIMER_TOAST);

@@ -11,6 +11,7 @@ mod kyiv;
 mod label;
 mod net;
 mod notify;
+mod outage;
 mod providers;
 mod schedule;
 mod settings;

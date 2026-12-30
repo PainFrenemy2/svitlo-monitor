@@ -6,8 +6,9 @@ use crate::flyout::{self, View};
 use crate::gfx::{Align, Canvas, Font, Gfx, Rect};
 use crate::kyiv::{Date, Now};
 use crate::label;
+use crate::outage::{Cause, Outage, Scope, minute};
 use crate::providers::{self, AddrRow, Verdict};
-use crate::schedule::{DayPlan, Plan};
+use crate::schedule::{DayPlan, Exempt, Plan};
 use crate::settings::{self, Lookup};
 use crate::theme::{Color, DARK, LIGHT, Palette};
 use crate::tray::{IconState, draw_icon};
@@ -100,7 +101,66 @@ fn sample_plan() -> Plan {
     Plan {
         days: vec![DayPlan { date: d, off: today.to_vec() }, DayPlan { date: d.add_days(1), off: tomorrow.to_vec() }],
         published: Some((d, 22 * 60 + 36)),
-        notice: None,
+        ..Default::default()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Case {
+    Plain,
+    Loading,
+    Offline,
+    Nothing,
+    NothingOutage,
+    House,
+    Overdue,
+    Street,
+    Village,
+    Spared,
+}
+
+fn plan_for(case: Case, now: &Now) -> Plan {
+    let d = now.date;
+    let outage = |scope: Scope, cause: Cause, until: u32, places: &[&str]| {
+        Some(Outage {
+            cause,
+            scope,
+            since: Some(minute(d, 15, 10)),
+            until: Some(minute(d, until, 0)),
+            city: "Видричі".into(),
+            places: places.iter().map(|p| p.to_string()).collect(),
+            queue: Some(4),
+            checked: now.unix,
+        })
+    };
+    let none = Plan::default;
+    match case {
+        Case::Plain => sample_plan(),
+        Case::Loading | Case::Offline | Case::Nothing => none(),
+        Case::NothingOutage => Plan { outage: outage(Scope::House, Cause::Emergency, 20, &[]), ..none() },
+        Case::House => Plan { outage: outage(Scope::House, Cause::Emergency, 20, &[]), ..sample_plan() },
+        Case::Overdue => Plan { outage: outage(Scope::House, Cause::Planned, 16, &[]), ..sample_plan() },
+        Case::Street => {
+            let houses = ["1", "3", "3а", "9", "11", "13", "15", "17/2", "21", "23", "25", "27", "29"];
+            Plan { outage: outage(Scope::Street, Cause::Emergency, 20, &houses), ..sample_plan() }
+        }
+        Case::Village => {
+            let streets = ["Лесі Українки", "Лісова", "Центральна"];
+            Plan { outage: outage(Scope::Place, Cause::Planned, 18, &streets), ..sample_plan() }
+        }
+        Case::Spared => {
+            let mut plan = sample_plan();
+            for date in [d, d.add_days(1)] {
+                let mask = plan.table(date, 4).unwrap_or(0);
+                plan.judge(Exempt { date, queue: 4, mask }, false);
+            }
+            plan.site_notice = Some(
+                "14.12.2026 будуть застосовуватись заходи обмеження споживання лише у Камінь-Каширському та \
+                 Ковельському районах Волинської області (для інших районів області без обмежень)."
+                    .into(),
+            );
+            plan
+        }
     }
 }
 
@@ -122,6 +182,7 @@ fn render_to_png<H: Copy + PartialEq>(
     save_png(path, pw, ph, &off.pixels().map_err(|e| e.to_string())?)
 }
 
+#[derive(Clone, Copy)]
 struct Shot {
     name: &'static str,
     dark: bool,
@@ -129,15 +190,31 @@ struct Shot {
     at: (u32, u32),
     view: View,
     hover: Option<(flyout::Hit, f32, f32)>,
-    empty: bool,
+    case: Case,
     compact: bool,
 }
 
+const PANEL: Shot = Shot {
+    name: "panel-dark",
+    dark: true,
+    queues: &[4],
+    at: (16, 48),
+    view: View::Mine,
+    hover: None,
+    case: Case::Plain,
+    compact: false,
+};
+
 fn panel(g: &Gfx, dir: &Path, s: &Shot) -> Result<(), String> {
     let p = if s.dark { &DARK } else { &LIGHT };
-    let plan = if s.empty { Plan::default() } else { sample_plan() };
     let now = Now::at(Date::new(2026, 12, 14), s.at.0, s.at.1);
-    let sync = SyncState { busy: s.empty, last_ok: (!s.empty).then_some(now.unix - 25), error: None, retry_at: None };
+    let plan = plan_for(s.case, &now);
+    let sync = SyncState {
+        busy: s.case == Case::Loading,
+        last_ok: (!matches!(s.case, Case::Loading | Case::Offline)).then_some(now.unix - 25),
+        error: (s.case == Case::Offline).then(|| "немає інтернету".into()),
+        retry_at: None,
+    };
     let m = flyout::Model {
         plan: &plan,
         queues: s.queues,
@@ -254,117 +331,34 @@ pub fn run(dir: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let g = Gfx::new().map_err(|e| e.to_string())?;
     icons(&g, dir)?;
+    let hover = Some((flyout::Hit::Timeline(1), 196.0, 430.0));
     let shots = [
-        Shot {
-            name: "panel-dark",
-            dark: true,
-            queues: &[4],
-            at: (16, 48),
-            view: View::Mine,
-            hover: None,
-            empty: false,
-            compact: false,
-        },
-        Shot {
-            name: "panel-light",
-            dark: false,
-            queues: &[4],
-            at: (16, 48),
-            view: View::Mine,
-            hover: None,
-            empty: false,
-            compact: false,
-        },
-        Shot {
-            name: "panel-soon",
-            dark: true,
-            queues: &[4],
-            at: (18, 7),
-            view: View::Mine,
-            hover: None,
-            empty: false,
-            compact: false,
-        },
-        Shot {
-            name: "panel-off",
-            dark: true,
-            queues: &[4],
-            at: (19, 42),
-            view: View::Mine,
-            hover: Some((flyout::Hit::Timeline(1), 196.0, 430.0)),
-            empty: false,
-            compact: false,
-        },
-        Shot {
-            name: "panel-night",
-            dark: true,
-            queues: &[4],
-            at: (23, 15),
-            view: View::Mine,
-            hover: None,
-            empty: false,
-            compact: false,
-        },
-        Shot {
-            name: "panel-multi",
-            dark: true,
-            queues: &[3, 4, 9],
-            at: (18, 7),
-            view: View::Mine,
-            hover: None,
-            empty: false,
-            compact: false,
-        },
-        Shot {
-            name: "panel-multi-light",
-            dark: false,
-            queues: &[3, 4, 9],
-            at: (18, 7),
-            view: View::Mine,
-            hover: None,
-            empty: false,
-            compact: false,
-        },
-        Shot {
-            name: "panel-multi-compact",
-            dark: true,
-            queues: &[3, 4, 9],
-            at: (18, 7),
-            view: View::Mine,
-            hover: None,
-            empty: false,
-            compact: true,
-        },
-        Shot {
-            name: "panel-all",
-            dark: true,
-            queues: &[4],
-            at: (16, 48),
-            view: View::All,
-            hover: None,
-            empty: false,
-            compact: false,
-        },
-        Shot {
-            name: "panel-noqueue",
-            dark: false,
-            queues: &[],
-            at: (16, 48),
-            view: View::Mine,
-            hover: None,
-            empty: false,
-            compact: false,
-        },
-        Shot {
-            name: "panel-loading",
-            dark: true,
-            queues: &[4],
-            at: (16, 48),
-            view: View::Mine,
-            hover: None,
-            empty: true,
-            compact: false,
-        },
+        PANEL,
+        Shot { name: "panel-light", dark: false, ..PANEL },
+        Shot { name: "panel-soon", at: (18, 7), ..PANEL },
+        Shot { name: "panel-off", at: (19, 42), hover, ..PANEL },
+        Shot { name: "panel-night", at: (23, 15), ..PANEL },
+        Shot { name: "panel-multi", queues: &[3, 4, 9], at: (18, 7), ..PANEL },
+        Shot { name: "panel-multi-light", dark: false, queues: &[3, 4, 9], at: (18, 7), ..PANEL },
+        Shot { name: "panel-multi-compact", queues: &[3, 4, 9], at: (18, 7), compact: true, ..PANEL },
+        Shot { name: "panel-all", view: View::All, ..PANEL },
+        Shot { name: "panel-noqueue", dark: false, queues: &[], ..PANEL },
+        Shot { name: "panel-noqueue-nothing", queues: &[], case: Case::Nothing, ..PANEL },
+        Shot { name: "panel-loading", case: Case::Loading, ..PANEL },
+        Shot { name: "panel-offline", case: Case::Offline, ..PANEL },
+        Shot { name: "panel-nothing", case: Case::Nothing, ..PANEL },
+        Shot { name: "panel-nothing-light", dark: false, case: Case::Nothing, ..PANEL },
+        Shot { name: "panel-nothing-outage", case: Case::NothingOutage, ..PANEL },
+        Shot { name: "panel-outage", case: Case::House, ..PANEL },
+        Shot { name: "panel-outage-light", dark: false, case: Case::House, ..PANEL },
+        Shot { name: "panel-outage-overdue", case: Case::Overdue, ..PANEL },
+        Shot { name: "panel-outage-street", case: Case::Street, ..PANEL },
+        Shot { name: "panel-outage-street-light", dark: false, case: Case::Street, ..PANEL },
+        Shot { name: "panel-outage-village", case: Case::Village, ..PANEL },
+        Shot { name: "panel-outage-multi", queues: &[3, 4, 9], case: Case::House, ..PANEL },
+        Shot { name: "panel-spared", case: Case::Spared, ..PANEL },
+        Shot { name: "panel-spared-light", dark: false, case: Case::Spared, ..PANEL },
+        Shot { name: "panel-spared-multi", queues: &[3, 4], case: Case::Spared, ..PANEL },
     ];
     for s in &shots {
         panel(&g, dir, s)?;
@@ -406,28 +400,41 @@ pub fn run(dir: &Path) -> Result<(), String> {
         let p = if dark { &DARK } else { &LIGHT };
         render_to_png(&g, p, &dir.join(format!("{name}.png")), setup::W, v.height(), |ui| setup::paint(ui, &v))?;
     }
-    let plan = sample_plan();
     let d = Date::new(2026, 12, 14);
-    let strips: [Strip; 9] = [
-        ("taskbar-noqueue", false, &[], (16, 48), false),
-        ("taskbar-calm", false, &[4], (16, 48), false),
-        ("taskbar-soon", false, &[4], (18, 7), false),
-        ("taskbar-alert", false, &[4], (18, 27), true),
-        ("taskbar-off", false, &[4], (19, 42), false),
-        ("taskbar-multi", false, &[3, 4, 9], (18, 7), false),
-        ("taskbar-many", false, &[0, 1, 2, 3, 4, 9], (18, 7), false),
-        ("taskbar-calm-light", true, &[4], (16, 48), false),
-        ("taskbar-multi-light", true, &[3, 4, 9], (18, 7), false),
+    let strips: [Strip; 16] = [
+        ("taskbar-noqueue", false, &[], (16, 48), Case::Plain),
+        ("taskbar-calm", false, &[4], (16, 48), Case::Plain),
+        ("taskbar-soon", false, &[4], (18, 7), Case::Plain),
+        ("taskbar-alert", false, &[4], (18, 27), Case::Plain),
+        ("taskbar-off", false, &[4], (19, 42), Case::Plain),
+        ("taskbar-multi", false, &[3, 4, 9], (18, 7), Case::Plain),
+        ("taskbar-many", false, &[0, 1, 2, 3, 4, 9], (18, 7), Case::Plain),
+        ("taskbar-calm-light", true, &[4], (16, 48), Case::Plain),
+        ("taskbar-multi-light", true, &[3, 4, 9], (18, 7), Case::Plain),
+        ("taskbar-outage", false, &[4], (16, 48), Case::House),
+        ("taskbar-outage-light", true, &[4], (16, 48), Case::House),
+        ("taskbar-outage-overdue", false, &[4], (16, 48), Case::Overdue),
+        ("taskbar-outage-street", false, &[4], (16, 48), Case::Street),
+        ("taskbar-outage-village", false, &[4], (16, 48), Case::Village),
+        ("taskbar-outage-multi", false, &[3, 4, 9], (18, 7), Case::Street),
+        ("taskbar-outage-only", false, &[4], (16, 48), Case::NothingOutage),
     ];
-    for (name, light, queues, (hh, mm), blink) in strips {
+    for (name, light, queues, (hh, mm), case) in strips {
         let now = Now::at(d, hh, mm);
-        let content = label::content(&plan, queues, &now, 30, false);
+        let content = label::content(&plan_for(case, &now), queues, &now, 30);
+        let blink = name == "taskbar-alert";
         taskbar_strip(&g, &dir.join(format!("{name}.png")), light, &content, &fmt_clock(hh, mm), blink)?;
+    }
+    for case in [Case::Nothing, Case::Spared] {
+        let now = Now::at(d, 16, 48);
+        if !label::content(&plan_for(case, &now), &[4], &now, 30).lines.is_empty() {
+            return Err("the taskbar must stay empty without outages".into());
+        }
     }
     Ok(())
 }
 
-type Strip = (&'static str, bool, &'static [usize], (u32, u32), bool);
+type Strip = (&'static str, bool, &'static [usize], (u32, u32), Case);
 
 fn fmt_clock(hh: u32, mm: u32) -> String {
     format!("{hh:02}:{mm:02}")

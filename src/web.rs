@@ -345,7 +345,7 @@ fn window(owner: HWND, instance: HINSTANCE) -> Option<HWND> {
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
-            w!("Пошук черги — сайт Волиньобленерго"),
+            w!("Пошук черги - сайт Волиньобленерго"),
             style,
             x,
             y,
